@@ -215,6 +215,28 @@ aborts with "attachment not found". This is deliberate — it is what makes
 trailing paths unambiguous, and it fails loudly rather than silently
 reinterpreting the message.
 
+**A file can be refused after AppleScript has already said yes.** Messages
+answers the `send` event as soon as it has queued the message and only then
+tries to transfer the file. On macOS 27.2 it refuses files handed to it by
+AppleScript: the text arrives, the file never does, and the script result is
+indistinguishable from a success. The outcome exists only in `chat.db` — the
+message row keeps `is_sent = 0` and gets `error = 34`, and the attachment row
+stops at `transfer_state = 6`. A real send reaches `transfer_state = 5` and
+Messages copies the file into `~/Library/Messages/Attachments/`; a refused one
+keeps the original path in `attachment.filename`, which is the quickest way to
+tell the two apart. Measured on macOS 27.2.1 (26B131) on 29.11.2026; every
+attachment ever sent through this bridge sits at 6.
+
+`send` therefore takes `MAX(message.ROWID)` as a baseline before it talks to
+Messages, then polls the newer `is_from_me = 1` rows with
+`cache_has_attachments = 1` until each one has decided (sent, or a non-zero
+error). Exit codes with files: **0** every file confirmed out, **1** at least
+one refused — with its error number and transfer state — and **2** accepted but
+unconfirmed, which is either the timeout or an unreadable `chat.db` (no Full
+Disk Access). The wait is 10s; `MESSAGES_BRIDGE_VERIFY_TIMEOUT=<seconds>`
+changes it and `=0` skips the check and trusts Messages again (exit 0). A
+text-only send is untouched: no database read, no new exit code.
+
 If sending fails with `AppleEvent timed out (-1712)`, Messages.app's scripting
 interface is wedged rather than missing. The giveaway is that even
 `tell application "Messages" to get name of every account` hangs. Quitting and

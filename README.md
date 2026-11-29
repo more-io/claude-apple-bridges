@@ -344,6 +344,16 @@ messages-bridge send "ben@example.com" "" ~/Pictures/floorplan.png
 
 **Permissions:** reading needs **Full Disk Access** for the terminal; sending needs **Automation -> Messages**. The Automation prompt appears on first send, but Full Disk Access must be granted manually in System Settings before the first read.
 
+**A file transfer is verified, not assumed.** Messages accepts the AppleScript
+`send` before it tries to hand the file over, so a refused file used to be
+reported as sent. With files, `send` now checks `chat.db` afterwards: exit 0
+means every file really went out, exit 1 that Messages refused one (on macOS
+27.2 it refuses every file offered by AppleScript — `error 34` in the message
+row), and exit 2 that the transfer could not be confirmed within the wait (10s,
+`MESSAGES_BRIDGE_VERIFY_TIMEOUT=<seconds>`, `=0` skips the check). The check
+reads `chat.db`, so without Full Disk Access a file send ends in exit 2 rather
+than a false success. Text-only sends are unchanged.
+
 > **Note:** `send` delivers immediately and asks nothing. Any "confirm before sending" rule belongs in your Claude Code instructions, not in the tool.
 
 **If `send` fails with `AppleEvent timed out (-1712)`:** Messages.app's scripting interface is wedged, not missing. The giveaway is that even a trivial script such as `tell application "Messages" to get name of every account` hangs. Quit Messages.app and reopen it — sending works again immediately.

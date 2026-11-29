@@ -168,6 +168,23 @@ Then ask Claude: "Summarize my unread messages and tell me which ones need an an
 ~/.claude/messages-bridge send "Anna Muller" "Sorry for the delay — yes, that works."
 ```
 
+## Files currently do not leave the Mac
+
+On macOS 27.2 Messages refuses every file handed to it by AppleScript: the text
+of the call arrives, the file does not. The bridge no longer reports that as a
+success — it checks `chat.db` after the send and tells you what happened.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | every file confirmed out |
+| 1 | Messages refused a file (error 34) — the text went, the file did not |
+| 2 | not confirmed within the wait, or `chat.db` unreadable (no Full Disk Access) |
+
+So check the exit code instead of the wording when a `send` carries a file.
+Until Apple fixes it, send the file from Messages.app by hand or use
+`mail-bridge` with the file as an attachment. `MESSAGES_BRIDGE_VERIFY_TIMEOUT`
+sets the wait in seconds (default 10, `0` turns the check off).
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -176,4 +193,5 @@ Then ask Claude: "Summarize my unread messages and tell me which ones need an an
 | `send` fails with `AppleEvent timed out (-1712)` | Messages.app's scripting interface is wedged. Quit Messages.app and reopen it; sending works again immediately. A telltale sign is that even a trivial script like `tell application "Messages" to get name of every account` hangs. |
 | Names show as raw phone numbers | No Contacts permission. Run any command once from Terminal and approve the prompt, or grant it under Privacy & Security → Contacts. |
 | A message shows as `￼` | That row is an attachment (image, link preview) with no text body. |
+| `send` reports a refused file (exit 1, `message error 34`) | Messages does not take files from AppleScript on macOS 27.2. Nothing to fix in the bridge — send the file from Messages.app or use `mail-bridge`. |
 | `Error: attachment not found` on a path you can see | The text was not quoted, so a word of it was read as a file path. `<text>` must be one argument. |
