@@ -213,6 +213,29 @@ check        "delete missing arg: exits 1"         1  "$MB" delete
 check_contains "delete dry-run: no --force"       "Dry-run" "$MB" delete "1"
 check        "unknown command: exits 1"            1  "$MB" xyzzy
 
+# ─── messages-bridge ──────────────────────────────────────────────
+
+echo ""
+echo "messages-bridge"
+echo "───────────────"
+
+SB="$BRIDGE_DIR/messages-bridge"
+
+check        "chats: exits 0"                      0  "$SB" chats 3
+check        "unread: exits 0"                     0  "$SB" unread 3
+check_contains "search nonexistent: no results"    "No messages" "$SB" search "xyzzy_nonexistent_42"
+check        "list missing arg: exits 1"           1  "$SB" list
+check        "read missing arg: exits 1"           1  "$SB" read
+check        "send missing arg: exits 1"           1  "$SB" send
+# Nothing in here may send a real message, so `send` is only exercised on the
+# paths that refuse BEFORE Messages is asked: no content, a file that is not
+# there, a directory in place of a file, and a name no contact carries.
+check        "send with nothing to send: exits 1"  1  "$SB" send "test@test.com"
+check        "send with a missing file: exits 1"   1  "$SB" send "test@test.com" "text" "/nonexistent/x.png"
+check        "send with a directory: exits 1"      1  "$SB" send "test@test.com" "text" "/tmp"
+check        "send to an unknown name: exits 1"    1  "$SB" send "Zzyzx Nonexistent Person" "text"
+check        "unknown command: exits 1"            1  "$SB" xyzzy
+
 # ─── tmux-bridge ──────────────────────────────────────────────────
 
 echo ""

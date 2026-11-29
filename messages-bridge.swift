@@ -58,6 +58,24 @@ func openDB() -> OpaquePointer {
     return handle
 }
 
+/// Opens chat.db read-only but returns nil instead of exiting when it is not
+/// readable. `send` uses this to check afterwards whether Messages really
+/// transferred a file: sending must keep working on a machine without Full
+/// Disk Access, so an unreadable database downgrades the check to a note.
+func openDBIfReadable() -> OpaquePointer? {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2("file:\(dbPath)?mode=ro", &db,
+                          SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
+          let handle = db else { return nil }
+    var probe: OpaquePointer?
+    guard sqlite3_prepare_v2(handle, "SELECT ROWID FROM message LIMIT 1", -1, &probe, nil) == SQLITE_OK else {
+        sqlite3_close(handle)
+        return nil
+    }
+    sqlite3_finalize(probe)
+    return handle
+}
+
 /// Runs a query; `row` returns false to stop stepping early (used by search).
 func query(_ db: OpaquePointer, _ sql: String, _ binds: [Any] = [],
            row: (OpaquePointer) -> Bool) {
@@ -419,6 +437,105 @@ func absolutePath(_ path: String) -> String {
         .appendingPathComponent(expanded).standardized.path
 }
 
+/// What chat.db says about one outgoing message that carries a file.
+struct AttachmentOutcome {
+    let rowID: Int64
+    let isSent: Bool
+    let error: Int64
+    let transferState: Int64
+    let filename: String
+    /// Messages has made up its mind only once it reports a send or an error.
+    var decided: Bool { isSent || error != 0 }
+}
+
+/// The highest message ROWID, taken before sending so the rows that belong to
+/// this send can be told apart from everything already in the database.
+func lastMessageRowID(_ db: OpaquePointer) -> Int64 {
+    var maxID: Int64 = 0
+    query(db, "SELECT IFNULL(MAX(ROWID), 0) FROM message") { s in
+        maxID = colInt(s, 0)
+        return false
+    }
+    return maxID
+}
+
+/// Messages answers the AppleScript `send` at once and only then tries to
+/// transfer the file, so a failed attachment is invisible in the script result.
+/// The outcome shows up in chat.db: a sent file leaves is_sent = 1, error = 0
+/// and transfer_state = 5, a refused one leaves is_sent = 0 with a non-zero
+/// error (34 on macOS 27.2.1) and transfer_state = 6. Polls until every
+/// expected row has decided, or the timeout runs out.
+func attachmentOutcomes(_ db: OpaquePointer, after baseline: Int64,
+                        expected: Int, timeout: Double) -> [AttachmentOutcome] {
+    let sql = """
+        SELECT m.ROWID, m.is_sent, IFNULL(m.error, 0),
+               IFNULL(a.transfer_state, -1), IFNULL(a.filename, '')
+          FROM message m
+          LEFT JOIN message_attachment_join j ON j.message_id = m.ROWID
+          LEFT JOIN attachment a ON a.ROWID = j.attachment_id
+         WHERE m.ROWID > ? AND m.is_from_me = 1 AND m.cache_has_attachments = 1
+         ORDER BY m.ROWID, a.ROWID
+        """
+    let deadline = Date().addingTimeInterval(timeout)
+    var rows: [AttachmentOutcome] = []
+    while true {
+        rows = []
+        query(db, sql, [baseline]) { s in
+            rows.append(AttachmentOutcome(rowID: colInt(s, 0),
+                                          isSent: colInt(s, 1) == 1,
+                                          error: colInt(s, 2),
+                                          transferState: colInt(s, 3),
+                                          filename: colText(s, 4) ?? ""))
+            return true
+        }
+        if rows.count >= expected, rows.allSatisfy({ $0.decided }) { break }
+        if Date() >= deadline { break }
+        usleep(400_000)
+    }
+    return rows
+}
+
+/// Reports what became of the files and returns the exit code: 0 every file
+/// confirmed out, 1 at least one refused, 2 accepted but unconfirmed.
+func reportAttachments(_ rows: [AttachmentOutcome], expected: Int,
+                       timeout: Double, summary: String) -> Int32 {
+    let failed = rows.filter { !$0.isSent && $0.error != 0 }
+    let sent = rows.filter { $0.isSent }
+    if !failed.isEmpty {
+        fputs("Error: Messages took the send but did not transfer "
+              + "\(failed.count) of \(expected) file\(expected == 1 ? "" : "s").\n", stderr)
+        for row in failed {
+            let name = row.filename.isEmpty
+                ? "message \(row.rowID)"
+                : (row.filename as NSString).lastPathComponent
+            fputs("  \(name) — message error \(row.error), transfer state \(row.transferState)\n", stderr)
+        }
+        if !sent.isEmpty {
+            fputs("\(sent.count) file\(sent.count == 1 ? "" : "s") did go out.\n", stderr)
+        }
+        fputs("""
+        Any text in the same call was sent; these files were not.
+        On macOS 27.2 Messages refuses files handed to it by AppleScript
+        (error 34), so this is not something the bridge can retry. Send the
+        file from Messages.app, or use another route such as mail-bridge.
+
+        """, stderr)
+        return 1
+    }
+    if sent.count >= expected {
+        print("Sent \(summary)")
+        return 0
+    }
+    fputs("""
+    Warning: Messages took the send, but chat.db did not confirm the \
+    file transfer within \(Int(timeout))s — treat it as unsent until you see it.
+    Raise the wait with MESSAGES_BRIDGE_VERIFY_TIMEOUT=<seconds>.
+
+    """, stderr)
+    print("Unconfirmed \(summary)")
+    return 2
+}
+
 /// Builds the send lines for one buddy variable: the text first (when there is
 /// any), then one `send` per file. Messages delivers each as its own message.
 func sendLines(buddy: String, text: String, attachments: [String]) -> String {
@@ -480,6 +597,16 @@ func cmdSend(to rawHandle: String, text: String, attachments rawAttachments: [St
         }
     }
 
+    // A refused file transfer shows up nowhere but chat.db, so remember where
+    // the message table ends before Messages appends this send's rows.
+    let verifyTimeout = max(0, Double(ProcessInfo.processInfo.environment["MESSAGES_BRIDGE_VERIFY_TIMEOUT"] ?? "") ?? 10)
+    var verifyDB: OpaquePointer?
+    var verifyBaseline: Int64?
+    if !attachments.isEmpty, verifyTimeout > 0 {
+        verifyDB = openDBIfReadable()
+        if let db = verifyDB { verifyBaseline = lastMessageRowID(db) }
+    }
+
     let script = """
     tell application "Messages"
         set theHandle to "\(asEscape(handle))"
@@ -523,7 +650,32 @@ func cmdSend(to rawHandle: String, text: String, attachments rawAttachments: [St
         let files = "\(attachments.count) file\(attachments.count == 1 ? "" : "s")"
         summary = summary.isEmpty ? files : "\(summary) + \(files)"
     }
-    print("Sent via \(service) to \(handle): \(summary)")
+    let label = "via \(service) to \(handle): \(summary)"
+
+    // Text alone is reported by Messages itself: if the script came back, it went.
+    guard !attachments.isEmpty else {
+        print("Sent \(label)")
+        exit(0)
+    }
+    guard verifyTimeout > 0 else {
+        fputs("Note: the file transfer was not checked (MESSAGES_BRIDGE_VERIFY_TIMEOUT=0).\n", stderr)
+        print("Sent \(label)")
+        exit(0)
+    }
+    guard let db = verifyDB, let baseline = verifyBaseline else {
+        fputs("""
+        Warning: chat.db is not readable, so the file transfer could not be
+        checked — Messages records a refused file only in its database. Full
+        Disk Access for this terminal turns the check on.
+
+        """, stderr)
+        print("Unconfirmed \(label)")
+        exit(2)
+    }
+    let rows = attachmentOutcomes(db, after: baseline,
+                                  expected: attachments.count, timeout: verifyTimeout)
+    exit(reportAttachments(rows, expected: attachments.count,
+                           timeout: verifyTimeout, summary: label))
 }
 
 // MARK: - Entry point
@@ -539,6 +691,8 @@ guard args.count > 1 else {
       messages-bridge read <chat|handle> [count]  Full untruncated messages (default: 10)
       messages-bridge send <handle> <text> [/path/to/attachment ...]
                                                   Send a message, optionally with files
+                                                  (a file transfer is checked in chat.db:
+                                                   exit 1 refused, exit 2 unconfirmed)
     """)
     exit(0)
 }
