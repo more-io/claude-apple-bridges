@@ -52,6 +52,26 @@ check_contains() {
     fi
 }
 
+check_lacks() {
+    local description="$1"
+    local needle="$2"
+    shift 2
+    local cmd=("$@")
+
+    output=$("${cmd[@]}" 2>&1)
+    actual_exit=$?
+
+    if [ "$actual_exit" -eq 0 ] && ! echo "$output" | grep -qi "$needle"; then
+        echo -e "  ${green}✓${reset} $description"
+        PASS=$((PASS + 1))
+    else
+        echo -e "  ${red}✗${reset} $description"
+        echo "    → exit $actual_exit, must not contain: '$needle'"
+        echo "    → output: $output"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
 # ─── reminders-bridge ────────────────────────────────────────────
 
 echo ""
@@ -195,7 +215,15 @@ check        "mailboxes: exits 0"                  0  "$MB" mailboxes
 check_contains "mailboxes: returns INBOX"          "INBOX" "$MB" mailboxes
 check        "list: exits 0"                       0  "$MB" list
 check        "unread: exits 0"                     0  "$MB" unread
+# #9 — Mail matches `mailbox "X" of acc` exactly, so a mailbox written in another case
+# (Exchange calls its inbox `Inbox`) used to come back as an AppleScript error that the
+# bridge then reported as "No messages". The name is resolved exactly first and only then
+# case-insensitively, so a lower-case name must now reach the same mailbox silently.
+check_lacks  "list with a lower-case mailbox name"  "AppleScript error" "$MB" list inbox
+check_lacks  "unread with a lower-case mailbox name" "AppleScript error" "$MB" unread inbox
+check_contains "list with an unknown mailbox says so" "Can't find a mailbox" "$MB" list "Zzyzx_nonexistent_42"
 check_contains "search nonexistent: no results"   "No messages" "$MB" search "xyzzy_nonexistent_42"
+check_contains "search --all-mailboxes: no results" "No messages" "$MB" search "xyzzy_nonexistent_42" --all-mailboxes
 check        "search missing arg: exits 1"         1  "$MB" search
 check        "read missing arg: exits 1"           1  "$MB" read
 check        "send missing arg: exits 1"           1  "$MB" send
@@ -344,7 +372,7 @@ fi
 # #7 follow-up — every flag on a read side must be a known read-only one. The command lists
 # are tested above, but a flag is what gets past them: `--mark-read` did. A new flag on a read
 # command fails here until it is either listed as read-only or refused in `deniedReadFlags`.
-MCP_READ_FLAGS_OK="--all --max --since --unread --raw --mid --html"   # read-only flags of the read sides
+MCP_READ_FLAGS_OK="--all --all-mailboxes --max --since --unread --raw --mid --html"   # read-only flags of the read sides
 MCP_READ_FLAGS_DENIED="--mark-read"                            # writing flags, refused by the server
 MCP_FLAGS=$(echo "$MCP_TOOLS" | perl -MJSON::PP -ne '
     my $r = eval { decode_json($_) } or next;

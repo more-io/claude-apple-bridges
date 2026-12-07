@@ -92,10 +92,10 @@ List unread messages. Filter runs inside Mail.app via a `whose` clause, so it's 
 
 ### search
 
-Search messages by subject and sender in INBOX. Supports unread-only and date-window filtering; both are executed inside Mail.app for speed.
+Search messages by subject and sender in INBOX, or in every mailbox of the account with `--all-mailboxes`. Supports unread-only and date-window filtering; both are executed inside Mail.app for speed.
 
 ```bash
-~/.claude/mail-bridge search <query> [max_results] [account] [--unread] [--since <X>] [--max N]
+~/.claude/mail-bridge search <query> [max_results] [account] [--unread] [--since <X>] [--max N] [--all-mailboxes]
 ```
 
 | Argument | Required | Description |
@@ -106,12 +106,18 @@ Search messages by subject and sender in INBOX. Supports unread-only and date-wi
 | `--unread` | No | Only include unread messages |
 | `--since <X>` | No | Only messages within `Nd`/`Nw`/`Nm` or `YYYY-MM-DD` |
 | `--max N` | No | Alternative to the positional `max_results` |
+| `--all-mailboxes` | No | Search every mailbox of the account, not just INBOX; each hit ends in `[mailbox]` |
 
 ```bash
 ~/.claude/mail-bridge search "invoice"
 ~/.claude/mail-bridge search "invoice" "iCloud"
 ~/.claude/mail-bridge search "google" --unread --since 30d --max 10
+~/.claude/mail-bridge search "invoice" "iCloud" --all-mailboxes --max 10
 ```
+
+`--all-mailboxes` asks every mailbox of the account one after another, nested ones
+included, so name an account and a `--max`: over all accounts it runs for minutes.
+Gmail accounts list each hit twice, once from `INBOX` and once from `[Gmail]/All Mail`.
 
 ### read
 
