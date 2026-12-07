@@ -140,6 +140,31 @@ lists them and names their folder.
   you touch `sendMessage`: a send that fails has to fail fast and leave no window
   behind.
 
+## Mail: finding a mailbox by name
+
+Neither lookup Mail offers is enough on its own, so `resolveMailbox` uses both, in
+this order:
+
+- `mailbox "INBOX" of acc` matches the name **exactly**. An Exchange account calls its
+  inbox `Inbox`, so the bridge's default mailbox was never found there and every
+  command answered "No messages" behind an AppleScript error (#9).
+- `first mailbox of acc whose name is "INBOX"` ignores case, but `mailboxes of
+  account` is a **flat list with every nested mailbox in it**. On the account
+  `192.168.4.4`, which carries a nested `apple/sent`, asking for `Sent` that way
+  returns the 108-message subfolder, while the exact form returns the 1161-message
+  top-level mailbox. `read <index>` and `delete <index>` count into whatever comes
+  back, so on its own this form deletes from the wrong mailbox.
+
+Exact first, case-insensitive only as the fallback, `missing value` when neither
+matches — and every caller checks for it (`list`/`read`/`delete` raise a readable
+error, `unread`/`search` return nothing). Keep that order when you touch it.
+
+`search --all-mailboxes` walks that same flat list, so it also reaches nested
+mailboxes — and on a large account it costs minutes. The result cap is therefore
+checked at the top of the **outer** loop as well: without it, `--max 1` still asked
+all 50 mailboxes of `192.168.4.4` (2:01 instead of 14s). Gmail accounts return each
+hit twice, once from `INBOX` and once from `[Gmail]/All Mail`.
+
 ## Mail: `whose` filters and delete
 
 A filtered list from Mail is not a set of stable references. Cleaning up test
