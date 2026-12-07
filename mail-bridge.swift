@@ -143,7 +143,7 @@ func listMessages(mailbox: String, account: String, count: Int) {
         tell application "Mail"
             set out to {}
             set acc to \(accountClause)
-            set msgs to messages of mailbox "\(escapeForAppleScript(mailbox))" of acc
+            set msgs to messages of (first mailbox of acc whose name is "\(escapeForAppleScript(mailbox))")
             set msgCount to count of msgs
             if msgCount is 0 then return out
             set endIdx to \(count)
@@ -190,7 +190,7 @@ func listUnreadForAccount(mailbox: String, accountClause: String, maxResults: In
                 return out
             end try
             try
-                set unreadMsgs to (messages of mailbox "\(escapeForAppleScript(mailbox))" of acc whose read status is false\(dateFilter))
+                set unreadMsgs to (messages of (first mailbox of acc whose name is "\(escapeForAppleScript(mailbox))") whose read status is false\(dateFilter))
             on error
                 return out
             end try
@@ -273,7 +273,7 @@ func searchMessagesForAccount(query: String, accountClause: String, maxResults: 
                 return out
             end try
             try
-                set matches to (messages of mailbox "INBOX" of acc whose (subject contains "\(escapedQuery)" or sender contains "\(escapedQuery)")\(unreadFilter)\(dateFilter))
+                set matches to (messages of (first mailbox of acc whose name is "INBOX") whose (subject contains "\(escapedQuery)" or sender contains "\(escapedQuery)")\(unreadFilter)\(dateFilter))
             on error
                 return out
             end try
@@ -345,7 +345,7 @@ func readMessage(index: Int, mailbox: String, account: String, markRead: Bool, r
     let result = runScript("""
         tell application "Mail"
             set acc to \(accountClause)
-            set msgs to messages of mailbox "\(escapeForAppleScript(mailbox))" of acc
+            set msgs to messages of (first mailbox of acc whose name is "\(escapeForAppleScript(mailbox))")
             set msgCount to count of msgs
             if \(index) < 1 or \(index) > msgCount then
                 return "INDEX_OUT_OF_RANGE"
@@ -556,7 +556,7 @@ func deleteMessage(index: Int, mailbox: String, account: String, force: Bool) {
     let result = runScript("""
         tell application "Mail"
             set acc to \(accountClause)
-            set msgs to messages of mailbox "\(escapeForAppleScript(mailbox))" of acc
+            set msgs to messages of (first mailbox of acc whose name is "\(escapeForAppleScript(mailbox))")
             set msgCount to count of msgs
             if \(index) < 1 or \(index) > msgCount then
                 return "INDEX_OUT_OF_RANGE"
