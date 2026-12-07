@@ -8,7 +8,7 @@
 //   mail-bridge mailboxes [account]                    - List mailboxes (default: first account)
 //   mail-bridge list [mailbox] [account] [count]       - List recent messages (default: INBOX, 20)
 //   mail-bridge unread [mailbox] [account]             - List unread messages (default: INBOX)
-//   mail-bridge search <query> [account]               - Search subject/sender in INBOX (output includes <mid:...>)
+//   mail-bridge search <query> [account]               - Search subject/sender in INBOX, or every mailbox with --all-mailboxes
 //   mail-bridge read <index> [mailbox] [account]       - Read message by index
 //   mail-bridge read --mid <message-id> [account]      - Read by RFC822 message-id (from search output)
 //   mail-bridge send <to> <subject> <body>             - Send a new email (plain text)
@@ -256,7 +256,9 @@ func listUnread(mailbox: String, account: String, maxResults: Int, sinceDays: In
 // listUnread: let Mail.app filter internally instead of iterating every
 // message in Swift with per-property IPC calls. Supports optional
 // --unread and --since date filters stacked into the same whose clause.
-func searchMessagesForAccount(query: String, accountClause: String, maxResults: Int, onlyUnread: Bool, sinceDays: Int, accountLabel: String) -> [String] {
+func searchMessagesForAccount(query: String, accountClause: String, maxResults: Int, onlyUnread: Bool, sinceDays: Int, accountLabel: String, allMailboxes: Bool) -> [String] {
+    let boxes = allMailboxes ? "every mailbox of acc" : "{first mailbox of acc whose name is \"INBOX\"}"
+    let boxSuffix = allMailboxes ? " & \" [\" & name of mb & \"]\"" : ""
     let escapedQuery = escapeForAppleScript(query)
     let unreadFilter = onlyUnread ? " and read status is false" : ""
     let dateFilter = sinceDays > 0
@@ -273,17 +275,18 @@ func searchMessagesForAccount(query: String, accountClause: String, maxResults: 
                 return out
             end try
             try
-                set matches to (messages of (first mailbox of acc whose name is "INBOX") whose (subject contains "\(escapedQuery)" or sender contains "\(escapedQuery)")\(unreadFilter)\(dateFilter))
+                set mbs to \(boxes)
             on error
                 return out
             end try
-            set n to count of matches
-            if n is 0 then return out
-            set endIdx to \(maxResults)
-            if endIdx > n then set endIdx to n
-            repeat with i from 1 to endIdx
+            repeat with mb in mbs
+                set matches to {}
                 try
-                    set m to item i of matches
+                    set matches to (messages of mb whose (subject contains "\(escapedQuery)" or sender contains "\(escapedQuery)")\(unreadFilter)\(dateFilter))
+                end try
+                repeat with m in matches
+                    if (count of out) ≥ \(maxResults) then exit repeat
+                try
                     set d to date received of m
                     set mo to month of d as integer as string
                     set da to day of d as string
@@ -291,9 +294,10 @@ func searchMessagesForAccount(query: String, accountClause: String, maxResults: 
                     try
                         set mid to message id of m
                     end try
-                    set entry to "\(prefixLiteral)<mid:" & mid & "> " & subject of m & " — " & sender of m & " (" & mo & "/" & da & ")"
+                    set entry to "\(prefixLiteral)<mid:" & mid & "> " & subject of m & " — " & sender of m & " (" & mo & "/" & da & ")"\(boxSuffix)
                     set end of out to entry
                 end try
+                end repeat
             end repeat
             return out
         end tell
@@ -301,7 +305,7 @@ func searchMessagesForAccount(query: String, accountClause: String, maxResults: 
     return descriptorToStrings(result)
 }
 
-func searchMessages(query: String, account: String, maxResults: Int, onlyUnread: Bool, sinceDays: Int) {
+func searchMessages(query: String, account: String, maxResults: Int, onlyUnread: Bool, sinceDays: Int, allMailboxes: Bool) {
     let limit = maxResults > 0 ? maxResults : 50
     let filterNote = [
         onlyUnread ? "unread" : nil,
@@ -313,7 +317,7 @@ func searchMessages(query: String, account: String, maxResults: Int, onlyUnread:
         var all: [String] = []
         for accName in accountNames {
             let clause = "account \"\(escapeForAppleScript(accName))\""
-            let rows = searchMessagesForAccount(query: query, accountClause: clause, maxResults: limit, onlyUnread: onlyUnread, sinceDays: sinceDays, accountLabel: accName)
+            let rows = searchMessagesForAccount(query: query, accountClause: clause, maxResults: limit, onlyUnread: onlyUnread, sinceDays: sinceDays, accountLabel: accName, allMailboxes: allMailboxes)
             all.append(contentsOf: rows)
             if all.count >= limit { break }
         }
@@ -326,7 +330,7 @@ func searchMessages(query: String, account: String, maxResults: Int, onlyUnread:
         }
     } else {
         let clause = "account \"\(escapeForAppleScript(account))\""
-        let matches = searchMessagesForAccount(query: query, accountClause: clause, maxResults: limit, onlyUnread: onlyUnread, sinceDays: sinceDays, accountLabel: "")
+        let matches = searchMessagesForAccount(query: query, accountClause: clause, maxResults: limit, onlyUnread: onlyUnread, sinceDays: sinceDays, accountLabel: "", allMailboxes: allMailboxes)
         if matches.isEmpty {
             print("No messages matching '\(query)'\(suffix).")
         } else {
@@ -587,7 +591,7 @@ guard args.count >= 2 else {
     print("  mail-bridge mailboxes [account]")
     print("  mail-bridge list [mailbox] [account] [count]")
     print("  mail-bridge unread [mailbox] [account] [--all] [--max N] [--since <Nd|YYYY-MM-DD>]")
-    print("  mail-bridge search <query> [max_results] [account] [--unread] [--since <Nd|YYYY-MM-DD>] [--max N]")
+    print("  mail-bridge search <query> [max_results] [account] [--unread] [--since <Nd|YYYY-MM-DD>] [--max N] [--all-mailboxes]")
     print("  mail-bridge read <index> [mailbox] [account] [--mark-read] [--raw]")
     print("  mail-bridge read --mid <message-id> [account] [--mark-read] [--raw]")
     print("  mail-bridge send <to> <subject> <body> [/path/to/attachment ...] [--from <email>] [--html-file <path>] [--force]")
@@ -694,12 +698,13 @@ case "unread":
 
 case "search":
     guard args.count >= 3 else {
-        fputs("Usage: mail-bridge search <query> [max_results] [account] [--unread] [--since <Nd|YYYY-MM-DD>]\n", stderr)
+        fputs("Usage: mail-bridge search <query> [max_results] [account] [--unread] [--since <Nd|YYYY-MM-DD>] [--all-mailboxes]\n", stderr)
         exit(1)
     }
     var searchAccount = ""
     var searchMax = 50
     var searchUnread = false
+    var searchAllMailboxes = false
     var searchSinceDays = 0
     // Parse flags first, then treat the remaining positional args as before.
     var searchPositional: [String] = [args[2]]
@@ -709,6 +714,9 @@ case "search":
         switch a {
         case "--unread":
             searchUnread = true
+            j += 1
+        case "--all-mailboxes":
+            searchAllMailboxes = true
             j += 1
         case "--max":
             if j + 1 < args.count, let n = Int(args[j + 1]) { searchMax = n }
@@ -730,7 +738,7 @@ case "search":
             searchAccount = searchPositional[1]
         }
     }
-    searchMessages(query: searchPositional[0], account: searchAccount, maxResults: searchMax, onlyUnread: searchUnread, sinceDays: searchSinceDays)
+    searchMessages(query: searchPositional[0], account: searchAccount, maxResults: searchMax, onlyUnread: searchUnread, sinceDays: searchSinceDays, allMailboxes: searchAllMailboxes)
 
 case "read":
     let markRead = args.contains("--mark-read")

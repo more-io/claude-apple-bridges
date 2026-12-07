@@ -95,7 +95,7 @@ List unread messages. Filter runs inside Mail.app via a `whose` clause, so it's 
 Search messages by subject and sender in INBOX. Supports unread-only and date-window filtering; both are executed inside Mail.app for speed.
 
 ```bash
-~/.claude/mail-bridge search <query> [max_results] [account] [--unread] [--since <X>] [--max N]
+~/.claude/mail-bridge search <query> [max_results] [account] [--unread] [--since <X>] [--max N] [--all-mailboxes]
 ```
 
 | Argument | Required | Description |
@@ -106,6 +106,7 @@ Search messages by subject and sender in INBOX. Supports unread-only and date-wi
 | `--unread` | No | Only include unread messages |
 | `--since <X>` | No | Only messages within `Nd`/`Nw`/`Nm` or `YYYY-MM-DD` |
 | `--max N` | No | Alternative to the positional `max_results` |
+| `--all-mailboxes` | No | Search every mailbox of the account, not just INBOX; each hit ends in `[mailbox]` |
 
 ```bash
 ~/.claude/mail-bridge search "invoice"
