@@ -215,6 +215,19 @@ mail-bridge unread --all --since 7d --max 20
 mail-bridge search "invoice" --unread --since 30d
 ```
 
+**Mailbox names, and searching beyond the INBOX:** a mailbox is resolved by its exact
+name first and only then without regard to case, so `INBOX` reaches an Exchange account
+whose inbox is called `Inbox`, while an account that carries a nested `sent` next to its
+top-level `Sent` still answers with the one it always did. `search --all-mailboxes` walks
+every mailbox of the account, nested ones included, and ends each hit with `[mailbox]`.
+Give it an account and a `--max`: across all accounts it runs for minutes, and Gmail
+accounts return every hit twice, once from `INBOX` and once from `[Gmail]/All Mail`.
+
+```bash
+# Search Sent, Archive and every other mailbox of one account
+mail-bridge search "invoice" "iCloud" --all-mailboxes --max 10
+```
+
 **`--mid` example — fetch a specific message without knowing its INBOX index:**
 
 `search` now prints an `<mid:...>` token for every hit (RFC822 Message-ID).
