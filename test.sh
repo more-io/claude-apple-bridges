@@ -129,6 +129,38 @@ if "$RB" create-list "$RB_LIST" >/dev/null 2>&1; then
     check          "add --repeat without --due: exits 1"   1  "$RB" add "$RB_LIST" "half" --repeat weekly
     check_contains "add --due --repeat in one call"  "repeats weekly"       "$RB" add "$RB_LIST" "one-call" --due "2030-01-06 09:00" --repeat weekly
     check_contains "add --due --repeat: reads back"  "repeats: weekly"      "$RB" incomplete "$RB_LIST"
+
+    # A title is not unique: a repeating reminder leaves a completed copy behind
+    # for every past occurrence. delete used to take whichever copy EventKit
+    # returned first and could remove a completed one while the open one stayed
+    # (20.12.2026, list "4later"). The open copy must win, a tie must be refused,
+    # and the {id:…} from a listing must work as a selector.
+    "$RB" add "$RB_LIST" "dup" >/dev/null 2>&1
+    "$RB" complete "$RB_LIST" "dup" >/dev/null 2>&1
+    "$RB" add "$RB_LIST" "dup" >/dev/null 2>&1
+    check          "delete with a completed namesake: exits 0"  0  "$RB" delete "$RB_LIST" "dup" --force
+    if "$RB" incomplete "$RB_LIST" 2>&1 | grep -q "dup"; then
+        echo -e "  ${red}✗${reset} delete took the open copy, not the completed one"; FAIL=$((FAIL + 1))
+    else
+        echo -e "  ${green}✓${reset} delete took the open copy, not the completed one"; PASS=$((PASS + 1))
+    fi
+    check_contains "the completed copy survived"   "\[x\] dup"       "$RB" items "$RB_LIST"
+    check_contains "delete then takes the completed copy" "completed copy" "$RB" delete "$RB_LIST" "dup" --force
+
+    "$RB" add "$RB_LIST" "twin" >/dev/null 2>&1
+    "$RB" add "$RB_LIST" "twin" >/dev/null 2>&1
+    check          "delete on two open namesakes: exits 1"  1  "$RB" delete   "$RB_LIST" "twin" --force
+    check          "complete on two open namesakes: exits 1" 1 "$RB" complete "$RB_LIST" "twin"
+    if "$RB" delete "$RB_LIST" "twin" --force 2>&1 | grep -q "matches 2 reminders"; then
+        echo -e "  ${green}✓${reset} a tie lists the candidates instead of guessing"; PASS=$((PASS + 1))
+    else
+        echo -e "  ${red}✗${reset} a tie lists the candidates instead of guessing"; FAIL=$((FAIL + 1))
+    fi
+    RB_ID=$("$RB" incomplete "$RB_LIST" 2>/dev/null | sed -n 's/.*{id:\([^}]*\)}.*/\1/p' | head -1)
+    check          "complete by {id:…}: exits 0"      0  "$RB" complete "$RB_LIST" "{id:$RB_ID}"
+    check          "delete by {id:…}: exits 0"        0  "$RB" delete   "$RB_LIST" "{id:$RB_ID}" --force
+    check          "unknown id: exits 1"              1  "$RB" delete   "$RB_LIST" "{id:xyzzy-no-such-id}" --force
+
     rb_cleanup
 else
     echo "  (skipped repeat round trip: could not create a test list)"

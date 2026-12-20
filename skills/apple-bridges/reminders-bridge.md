@@ -127,7 +127,7 @@ Set or update the due date of a reminder.
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `listName` | Yes | Reminder list name |
-| `title` | Yes | Reminder title (must be incomplete) |
+| `title` | Yes | Reminder title (the open copy), or the `{id:…}` from a listing |
 | `datetime` | Yes | Due date in `YYYY-MM-DD HH:mm` format |
 
 ```bash
@@ -145,7 +145,7 @@ Set, change or remove the repeat rule of a reminder. Replaces any existing rule.
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `listName` | Yes | Reminder list name |
-| `title` | Yes | Reminder title (exact, must be incomplete) |
+| `title` | Yes | Reminder title (the open copy), or the `{id:…}` from a listing |
 | frequency | Yes | `daily`, `weekly`, `monthly`, `yearly`, or `none` to remove the repeat |
 | `interval` | No | Every n periods, default 1 (`monthly 2` = every two months) |
 
@@ -172,7 +172,7 @@ Set or update the notes of a reminder.
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `listName` | Yes | Reminder list name |
-| `title` | Yes | Reminder title (must be incomplete) |
+| `title` | Yes | Reminder title (the open copy), or the `{id:…}` from a listing |
 | `notes` | Yes | New notes content |
 
 ```bash
@@ -190,7 +190,7 @@ Mark a reminder as complete.
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `listName` | Yes | Reminder list name |
-| `title` | Yes | Reminder title (must be incomplete) |
+| `title` | Yes | Reminder title (the open copy), or the `{id:…}` from a listing |
 
 ```bash
 ~/.claude/reminders-bridge complete "Work" "Review PR #42"
@@ -207,7 +207,7 @@ Delete a reminder. Dry-run by default — use `--force` to actually delete.
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `listName` | Yes | Reminder list name |
-| `title` | Yes | Reminder title |
+| `title` | Yes | Reminder title, or the `{id:…}` from a listing |
 | `--force` | No | Actually delete (without: dry-run preview) |
 
 ```bash
@@ -218,12 +218,39 @@ Delete a reminder. Dry-run by default — use `--force` to actually delete.
 ~/.claude/reminders-bridge delete "Work" "Old task" --force
 ```
 
+`delete` is the only command that will take a completed reminder, and only when
+no open one carries the title; it then prints `(completed copy)`.
+
+## Picking one of several reminders with the same title
+
+A repeating reminder leaves a completed copy behind for every past occurrence, so
+a title often matches more than one reminder. Every command that changes something
+takes the **open** copy and ignores completed ones. If two *open* reminders share
+the title, nothing is changed — the command exits 1 and lists the candidates:
+
+```
+'Pills' matches 2 reminders in 'Todos'. Repeat the command with one of these ids instead of the title:
+  [ ] Pills (due: 12/22/26, 8:00 AM) {id:50C852FB-C826-4651-A214-90F58BDCF312}
+  [ ] Pills (due: 12/22/26, 8:00 PM) {id:8061229A-F2FE-477A-B60D-D952316BA8F8}
+```
+
+Every listing prints that `{id:…}` token, and it can be passed wherever a title is
+expected (`set-due`, `set-repeat`, `set-notes`, `rename`, `complete`, `delete`).
+Quote it — the braces are shell syntax:
+
+```bash
+~/.claude/reminders-bridge complete "Todos" "{id:8061229A-F2FE-477A-B60D-D952316BA8F8}"
+```
+
+An id is taken at face value: it also selects a completed reminder, since naming
+one by id is unambiguous.
+
 ## Output Format
 
 Reminders are displayed as:
 
 ```
-[x] Buy groceries! (due: 01.03.26, 09:00) [repeats: weekly] [Shopping]
+[x] Buy groceries! (due: 01.03.26, 09:00) [repeats: weekly] [Shopping] {id:69B27F53-98DC-4983-8075-269A1935958B}
      Notes: Organic milk and sourdough bread
 ```
 

@@ -140,6 +140,31 @@ lists them and names their folder.
   you touch `sendMessage`: a send that fails has to fail fast and leave no window
   behind.
 
+## Reminders: which reminder a title means
+
+A title does not identify a reminder. A repeating reminder keeps one completed
+copy per past occurrence, all under the same title, and EventKit hands them back
+in no useful order — on 20.12.2026 `delete "4later" "<title>" --force` removed a
+completed copy, printed `Deleted: …`, and left the open reminder standing.
+
+So every title-based command goes through `resolveReminder` / `pickReminder`
+instead of `reminders.first(where: { $0.title == … })`:
+
+1. A selector in `{id:…}` form — the token every listing prints — resolves by
+   `calendarItemIdentifier` and nothing else. Completion state is not checked:
+   the caller named that one reminder on purpose. A bare identifier also works,
+   but only after no title matched, so a title can never be shadowed by an id.
+2. Otherwise the title is matched and the **open** copies win. `allowCompleted`
+   (only `delete` passes it) widens the pool to completed copies when no open one
+   is left — deleting a stale copy is legitimate housekeeping, and the output
+   marks it `(completed copy)`.
+3. Two matches in the chosen pool end the command: exit 1, candidates listed on
+   stderr with their ids. Never guess which of two namesakes was meant.
+
+Keep that order when you add a command that takes a title. The echo after a save
+prints `match.title`, not the selector, so a command run with an id still names
+the reminder it touched.
+
 ## Mail: finding a mailbox by name
 
 Neither lookup Mail offers is enough on its own, so `resolveMailbox` uses both, in

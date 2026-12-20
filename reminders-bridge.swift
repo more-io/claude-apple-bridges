@@ -19,6 +19,8 @@
 //   reminders-bridge set-notes <listName> <title> <notes>  - Set or update notes
 //   reminders-bridge complete <listName> <title>        - Mark a reminder as complete
 //   reminders-bridge delete <listName> <title>          - Delete a reminder
+// Anywhere <title> is taken, the "{id:…}" a listing prints works too, and is
+// the way to single out one of several reminders sharing a title.
 
 import EventKit
 import Foundation
@@ -61,17 +63,18 @@ func findCalendar(named listName: String) -> EKCalendar? {
 
 // MARK: - Formatting
 
+func dueSuffix(_ reminder: EKReminder) -> String {
+    guard let due = reminder.dueDateComponents,
+          let date = Calendar.current.date(from: due) else { return "" }
+    let formatter = DateFormatter()
+    formatter.dateStyle = .short
+    formatter.timeStyle = .short
+    return " (due: \(formatter.string(from: date)))"
+}
+
 func formatReminder(_ reminder: EKReminder) {
     let status = reminder.isCompleted ? "[x]" : "[ ]"
-    let dueStr: String
-    if let due = reminder.dueDateComponents, let date = Calendar.current.date(from: due) {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-        dueStr = " (due: \(formatter.string(from: date)))"
-    } else {
-        dueStr = ""
-    }
+    let dueStr = dueSuffix(reminder)
     let priority: String
     switch reminder.priority {
     case 1...4: priority = " !!"
@@ -97,6 +100,75 @@ func formatReminder(_ reminder: EKReminder) {
     let idStr = " {id:\(reminder.calendarItemIdentifier)}"
     let notesStr = (reminder.notes != nil && !reminder.notes!.isEmpty) ? "\n     Notes: \(reminder.notes!)" : ""
     print("\(status) \(reminder.title ?? "(no title)")\(priority)\(dueStr)\(recurrenceStr)\(listStr)\(idStr)\(notesStr)")
+}
+
+// MARK: - Picking the Right Reminder
+
+// Every mutating command takes a title, and a title is not unique. A repeating
+// reminder leaves a completed copy behind for each past occurrence, and nothing
+// stops two open reminders from sharing a name. Matching on the title alone took
+// whichever hit EventKit happened to return first: on 20.12.2026 `delete --force`
+// removed a completed copy of a daily reminder in "4later" and left the open one
+// standing, while still reporting "Deleted: …". So an id wins over a title, open
+// copies come before completed ones, and a real tie is refused, never guessed.
+enum ReminderMatch {
+    case one(EKReminder)
+    case miss
+    case ambiguous([EKReminder])
+}
+
+// Listings print "{id:…}" after every reminder. Both that whole token and the
+// bare identifier inside it work as a selector, so one can be copied straight
+// out of `incomplete`, `items`, `search`, `today` or `overdue`.
+func resolveReminder(_ reminders: [EKReminder], selector: String,
+                     allowCompleted: Bool) -> ReminderMatch {
+    if selector.hasPrefix("{id:") && selector.hasSuffix("}") {
+        let id = String(selector.dropFirst(4).dropLast())
+        // An id names exactly one reminder, so its completion state is not
+        // second-guessed — the caller picked that one on purpose.
+        if let hit = reminders.first(where: { $0.calendarItemIdentifier == id }) { return .one(hit) }
+        return .miss
+    }
+    let byTitle = reminders.filter { $0.title == selector }
+    if byTitle.isEmpty,
+       let hit = reminders.first(where: { $0.calendarItemIdentifier == selector }) {
+        // A bare identifier, only once no title matched: a title can never be
+        // shadowed by an id this way.
+        return .one(hit)
+    }
+    let open = byTitle.filter { !$0.isCompleted }
+    let pool = (open.isEmpty && allowCompleted) ? byTitle : open
+    switch pool.count {
+    case 0:  return .miss
+    case 1:  return .one(pool[0])
+    default: return .ambiguous(pool)
+    }
+}
+
+// Resolves, or reports why it could not and marks the command failed. Callers
+// treat nil as "stop here"; the exit code follows from commandFailed.
+func pickReminder(_ reminders: [EKReminder], selector: String, listName: String,
+                  allowCompleted: Bool = false) -> EKReminder? {
+    switch resolveReminder(reminders, selector: selector, allowCompleted: allowCompleted) {
+    case .one(let reminder):
+        return reminder
+    case .miss:
+        fputs(allowCompleted
+                ? "Reminder '\(selector)' not found.\n"
+                : "Reminder '\(selector)' not found or already completed.\n", stderr)
+        commandFailed = true
+        return nil
+    case .ambiguous(let matches):
+        fputs("'\(selector)' matches \(matches.count) reminders in '\(listName)'. "
+              + "Repeat the command with one of these ids instead of the title:\n", stderr)
+        for reminder in matches {
+            let status = reminder.isCompleted ? "[x]" : "[ ]"
+            fputs("  \(status) \(reminder.title ?? "(no title)")\(dueSuffix(reminder))"
+                  + " {id:\(reminder.calendarItemIdentifier)}\n", stderr)
+        }
+        commandFailed = true
+        return nil
+    }
 }
 
 // MARK: - Fetch Helpers
@@ -341,16 +413,15 @@ func setDueDate(listName: String, title: String, dateString: String) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
-        guard let match = reminders.first(where: { $0.title == title && !$0.isCompleted }) else {
-            fputs("Reminder '\(title)' not found or already completed.\n", stderr)
-            commandFailed = true
+        guard let match = pickReminder(reminders, selector: title, listName: listName) else {
             semaphore.signal()
             return
         }
+        let shown = match.title ?? title
         match.dueDateComponents = dueComponents(date)
         do {
             try store.save(match, commit: true)
-            print("Updated due date: \(title) → \(dateString)")
+            print("Updated due date: \(shown) → \(dateString)")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -371,11 +442,7 @@ func setRepeat(listName: String, title: String, frequency: EKRecurrenceFrequency
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
         defer { semaphore.signal() }
-        guard let match = reminders.first(where: { $0.title == title && !$0.isCompleted }) else {
-            fputs("Reminder '\(title)' not found or already completed.\n", stderr)
-            commandFailed = true
-            return
-        }
+        guard let match = pickReminder(reminders, selector: title, listName: listName) else { return }
         // EventKit ties a repetition to the due date; without one there is
         // nothing to repeat from. Refuse instead of saving a rule that means nothing.
         if frequency != nil && match.dueDateComponents == nil {
@@ -384,10 +451,11 @@ func setRepeat(listName: String, title: String, frequency: EKRecurrenceFrequency
             commandFailed = true
             return
         }
+        let shown = match.title ?? title
         applyRepeat(to: match, frequency: frequency, interval: interval)
         do {
             try store.save(match, commit: true)
-            print("Updated repeat: \(title) → \(repeatLabel(frequency, interval: interval))")
+            print("Updated repeat: \(shown) → \(repeatLabel(frequency, interval: interval))")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -406,16 +474,15 @@ func setNotes(listName: String, title: String, notes: String) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
-        guard let match = reminders.first(where: { $0.title == title && !$0.isCompleted }) else {
-            fputs("Reminder '\(title)' not found or already completed.\n", stderr)
-            commandFailed = true
+        guard let match = pickReminder(reminders, selector: title, listName: listName) else {
             semaphore.signal()
             return
         }
+        let shown = match.title ?? title
         match.notes = notes
         do {
             try store.save(match, commit: true)
-            print("Updated notes: \(title)")
+            print("Updated notes: \(shown)")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -435,16 +502,15 @@ func renameItem(listName: String, oldTitle: String, newTitle: String) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
-        guard let match = reminders.first(where: { $0.title == oldTitle && !$0.isCompleted }) else {
-            fputs("Reminder '\(oldTitle)' not found or already completed.\n", stderr)
-            commandFailed = true
+        guard let match = pickReminder(reminders, selector: oldTitle, listName: listName) else {
             semaphore.signal()
             return
         }
+        let shown = match.title ?? oldTitle
         match.title = newTitle
         do {
             try store.save(match, commit: true)
-            print("Renamed: \(oldTitle) → \(newTitle)")
+            print("Renamed: \(shown) → \(newTitle)")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -464,16 +530,15 @@ func completeReminder(listName: String, title: String) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
-        guard let match = reminders.first(where: { $0.title == title && !$0.isCompleted }) else {
-            fputs("Reminder '\(title)' not found or already completed.\n", stderr)
-            commandFailed = true
+        guard let match = pickReminder(reminders, selector: title, listName: listName) else {
             semaphore.signal()
             return
         }
+        let shown = match.title ?? title
         match.isCompleted = true
         do {
             try store.save(match, commit: true)
-            print("Completed: \(title)")
+            print("Completed: \(shown)")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -493,21 +558,25 @@ func deleteReminder(listName: String, title: String, force: Bool) {
     }
     let semaphore = DispatchSemaphore(value: 0)
     fetchAll(from: [calendar]) { reminders in
-        guard let match = reminders.first(where: { $0.title == title }) else {
-            fputs("Reminder '\(title)' not found.\n", stderr)
-            commandFailed = true
+        // Deleting a completed copy is legitimate housekeeping, so unlike the
+        // other mutators delete falls back to them — but only when no open
+        // reminder carries the title, and it says so in the output.
+        guard let match = pickReminder(reminders, selector: title, listName: listName,
+                                       allowCompleted: true) else {
             semaphore.signal()
             return
         }
+        let shown = match.title ?? title
+        let state = match.isCompleted ? " (completed copy)" : ""
         guard force else {
-            print("Would delete: \(title) (list: \(listName))")
+            print("Would delete: \(shown)\(state) (list: \(listName)) {id:\(match.calendarItemIdentifier)}")
             print("Re-run with --force to actually delete.")
             semaphore.signal()
             return
         }
         do {
             try store.remove(match, commit: true)
-            print("Deleted: \(title)")
+            print("Deleted: \(shown)\(state)")
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
             commandFailed = true
@@ -533,12 +602,15 @@ guard args.count >= 2 else {
     print("  reminders-bridge overdue")
     print("  reminders-bridge search <query>")
     print("  reminders-bridge add <listName> <title> [notes] [--due \"YYYY-MM-DD HH:mm\"] [--repeat <freq>] [--interval <n>]")
-    print("  reminders-bridge set-due <listName> <title> <\"YYYY-MM-DD HH:mm\">")
-    print("  reminders-bridge set-repeat <listName> <title> <daily|weekly|monthly|yearly|none> [interval]")
-    print("  reminders-bridge set-notes <listName> <title> <notes>")
-    print("  reminders-bridge rename <listName> <oldTitle> <newTitle>")
-    print("  reminders-bridge complete <listName> <title>")
-    print("  reminders-bridge delete <listName> <title>")
+    print("  reminders-bridge set-due <listName> <title|{id:…}> <\"YYYY-MM-DD HH:mm\">")
+    print("  reminders-bridge set-repeat <listName> <title|{id:…}> <daily|weekly|monthly|yearly|none> [interval]")
+    print("  reminders-bridge set-notes <listName> <title|{id:…}> <notes>")
+    print("  reminders-bridge rename <listName> <oldTitle|{id:…}> <newTitle>")
+    print("  reminders-bridge complete <listName> <title|{id:…}>")
+    print("  reminders-bridge delete <listName> <title|{id:…}> [--force]")
+    print("")
+    print("  A listing prints {id:…} after every reminder; pass that instead of the")
+    print("  title when several reminders share one.")
     exit(0)
 }
 
