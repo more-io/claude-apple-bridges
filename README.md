@@ -113,6 +113,21 @@ reminders-bridge complete <list> <title>                 Mark a reminder as comp
 reminders-bridge delete <list> <title> [--force]         Delete a reminder (dry-run without --force)
 ```
 
+**Two reminders with the same title:** a repeating reminder leaves a completed copy
+behind for every past occurrence, so a title rarely names just one. Every command
+that changes something therefore takes the open copy and ignores the completed
+ones; `delete` falls back to a completed copy only when no open one carries the
+title, and says so (`Deleted: Pills (completed copy)`). When the title is a genuine
+tie — two open reminders, same name — nothing is changed: the command exits 1 and
+lists the candidates with their ids. Each listing prints `{id:…}` after a reminder,
+and that token works in place of the title anywhere:
+
+```bash
+reminders-bridge incomplete Todos
+# [ ] Call the dentist (due: 12/22/26, 9:00 AM) [Todos] {id:F2703F22-F37C-413F-B8A4-4772A5D4FEEB}
+reminders-bridge complete Todos "{id:F2703F22-F37C-413F-B8A4-4772A5D4FEEB}"
+```
+
 A repeat needs a due date — EventKit repeats *from* it, so the weekday or day of month comes from the due date. `set-repeat` on a reminder without one fails with exit 1 and tells you to run `set-due` first; `add --repeat` without `--due` is rejected before anything is created. Output reads back as `[repeats: weekly]` / `[repeats: monthly (every 2)]` in `items`, `incomplete` and `search`.
 
 ### calendar-bridge
