@@ -37,6 +37,11 @@ let bridges: [Bridge] = [
     ("messages", "messages-bridge", "Apple Messages (iMessage/SMS)",
      ["chats", "unread", "list", "read", "search"],
      ["send"]),
+    // Read-only by construction: the call history is opened read-only and the bridge has
+    // no command that changes it. The empty write side means no calls_write tool exists.
+    ("calls", "calls-bridge", "macOS call history",
+     ["recent", "missed", "today", "search", "from"],
+     []),
     // #7 follow-up — split like the others. `write` types into any pane, which is the
     // most dangerous thing here, so it is alone on the write side: reading a pane can be
     // allowed once while every `write` is still approved one at a time.

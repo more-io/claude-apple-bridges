@@ -152,14 +152,39 @@ Search and manage Apple Contacts from Claude Code.
 ```
 contacts-bridge search <query>                                Search by name, email or phone
 contacts-bridge show <name>                                   Show full details for a contact
-contacts-bridge add <firstName> <lastName> [phone] [email]    Add a new contact
+contacts-bridge add <firstName> [lastName] [phone] [email]    Add a new contact
+        [--phone <v>] [--email <v>] [--company <v>] [--jobtitle <v>]      … or with named options
+        [--birthday <v>] [--note <v>] [--label <l>]
+        [--street <v>] [--zip <v>] [--city <v>] [--country <v>]
 contacts-bridge update <name> phone <value> [label]           Add a phone (append, keeps existing)
 contacts-bridge update <name> email <value> [label]           Add an email (append, keeps existing)
+contacts-bridge update <name> company <value>                 Set the company (single-valued)
+contacts-bridge update <name> jobtitle <value>                Set the job title (single-valued)
+contacts-bridge update <name> birthday <value>                Set the birthday
+contacts-bridge update <name> note <text>                     Set the note (see the caveat below)
+contacts-bridge update <name> address --street <v> --zip <v> --city <v> --country <v> [--label <l>]
+                                                              Append a postal address
 contacts-bridge remove <name> phone|email <value>             Remove a matching phone/email
 contacts-bridge delete <name> [--force]                       Delete a contact (dry-run without --force)
 contacts-bridge birthdays-today                               Contacts with birthday today
 contacts-bridge birthdays-upcoming <days>                     Upcoming birthdays in next N days
 ```
+
+**Append or set:** anything a contact can have more than one of — phones, emails, postal addresses — is **appended**, and an identical value is a no-op. Company, job title and birthday exist once per contact, so those are set. Nothing is ever silently replaced.
+
+**Birthday formats:** `YYYY-MM-DD`, `DD.MM.YYYY`, or `MM-DD` for a birthday whose year is unknown — Contacts stores that case natively.
+
+**The positional form still works.** `add <firstName> <lastName> [phone] [email]` is unchanged; the named options can be mixed in, and a flag wins over the positional value. A first name alone is enough — `add "Jane" --company "ACME"` creates a contact without a last name.
+
+```bash
+contacts-bridge add "Jane" "Roe" --company "ACME GmbH" --jobtitle "Head of Eng" \
+    --phone "+49 151 1234567" --birthday "1980-03-07" \
+    --street "Teststr. 1" --zip "80331" --city "München" --label work
+contacts-bridge update "Jane Roe" address --street "Zweitweg 9" --zip "10115" --city "Berlin" --label home
+```
+
+> **Notes do not work, and cannot.** Since macOS 10.15 reading or writing a contact's note requires the `com.apple.developer.contacts.notes` entitlement, which Apple grants per application — an ad-hoc signed CLI cannot carry it. `update … note` and `add --note` therefore fail with exit 1 and say so; every other field of the same `add` is still written. There is no workaround short of a signed app with that entitlement.
+
 
 ### notes-bridge
 Read and write Apple Notes from Claude Code.
@@ -387,6 +412,35 @@ than a false success. Text-only sends are unchanged.
 
 **If `send` fails with `AppleEvent timed out (-1712)`:** Messages.app's scripting interface is wedged, not missing. The giveaway is that even a trivial script such as `tell application "Messages" to get name of every account` hangs. Quit Messages.app and reopen it — sending works again immediately.
 
+### calls-bridge
+Read the macOS call history — the calls your iPhone synced over to the Mac.
+
+```
+calls-bridge recent [count]          Most recent calls (default: 20)
+calls-bridge missed [days]           Missed incoming calls of the last N days (default: 7)
+calls-bridge today                   Today's calls
+calls-bridge search <name|number>    Calls matching a contact name or a number
+calls-bridge from <name> [count]     Calls with one contact, across all their numbers
+```
+
+```
+2026-12-28 10:16  in       18:31  Jane Roe               +4915112345678  [Phone]
+2026-12-24 21:07  in       12:31  John Doe               +4915187654321  [FaceTime Video]
+2026-12-23 16:51  missed       —  —                      +441278551398   [Phone]
+```
+
+**Read-only by construction.** The database is opened read-only and there is no command that deletes or changes a call, so the MCP server exposes a `calls_read` tool and no `calls_write`.
+
+**Where the data comes from:** `~/Library/Application Support/CallHistoryDB/CallHistory.storedata`, the same store the Phone and FaceTime apps use. iPhone calls appear here via iCloud/Continuity, so what you see depends on that being switched on — this bridge reads the store, it does not sync it.
+
+**Names come from Contacts, not from the history.** The history itself almost never stores a name (4 of 1587 rows on the machine this was built on), so the bridge matches the number against Contacts on the last 9 digits. Without Contacts access you still get every call, just with numbers instead of names.
+
+**`search` vs `from`:** `search` matches a number fragment, a stored name or an address substring and is the quick one. `from` resolves the name through Contacts first and then matches **every** number and email that contact has, which is what you want when someone calls from the mobile one day and the landline the next.
+
+**Direction:** `out` when the call was placed from this account, `in` when it was answered, `missed` when it was not. An outgoing call never counts as missed — the underlying flag records whether *you* picked up, so it is only meaningful for incoming calls. A call that never connected shows `—` instead of a duration.
+
+**Needs Full Disk Access** for the terminal, like `messages-bridge`. Without it the bridge says so instead of failing obscurely.
+
 ---
 
 ## Setup
@@ -414,6 +468,7 @@ Or install individually:
 make install-reminders
 make install-calendar
 make install-contacts
+make install-calls
 make install-notes
 make install-mail
 make install-messages
@@ -493,11 +548,12 @@ Run each binary once from Terminal to trigger the macOS permission dialog:
 ~/.claude/notes-bridge accounts
 ~/.claude/mail-bridge accounts
 ~/.claude/messages-bridge chats
+~/.claude/calls-bridge recent 5
 ```
 
 Then approve in **System Settings → Privacy & Security → Reminders / Calendars / Contacts / Automation**. Notes and Mail access is granted automatically via AppleScript on first use.
 
-`messages-bridge` additionally needs **Full Disk Access** for your terminal (to read `chat.db`) — that one is not prompted for, grant it in **System Settings → Privacy & Security → Full Disk Access** and restart the terminal.
+`messages-bridge` and `calls-bridge` additionally need **Full Disk Access** for your terminal (to read `chat.db` and `CallHistory.storedata`) — that one is not prompted for, grant it in **System Settings → Privacy & Security → Full Disk Access** and restart the terminal. `calls-bridge` also uses Contacts access, but only to put names to numbers: without it every call is still listed.
 
 ### 3. Add to Claude Code allowed tools
 
@@ -513,7 +569,8 @@ Add the bridges to your **global** `~/.claude/settings.json` so they work across
       "Bash(~/.claude/notes-bridge*)",
       "Bash(~/.claude/mail-bridge*)",
       "Bash(~/.claude/tmux-bridge*)",
-      "Bash(~/.claude/messages-bridge*)"
+      "Bash(~/.claude/messages-bridge*)",
+      "Bash(~/.claude/calls-bridge*)"
     ]
   }
 }
@@ -613,7 +670,7 @@ Then add the server to `~/Library/Application Support/Claude/claude_desktop_conf
 
 macOS asks on behalf of **apple-bridges-mcp**, not Claude, so each grant covers the bridges and not the whole Claude app. Approve the prompt the first time a tool needs Reminders, Calendars, Contacts, or Automation (Notes, Mail, Messages).
 
-`messages-bridge` also needs **Full Disk Access**, which macOS never prompts for. In **System Settings → Privacy & Security → Full Disk Access**, click **+**, press **Cmd+Shift+.** to show hidden folders, and add `~/.claude/apple-bridges-mcp`. Then restart Claude Desktop.
+`messages-bridge` and `calls-bridge` also need **Full Disk Access**, which macOS never prompts for. In **System Settings → Privacy & Security → Full Disk Access**, click **+**, press **Cmd+Shift+.** to show hidden folders, and add `~/.claude/apple-bridges-mcp`. Then restart Claude Desktop.
 
 Rebuilding the server with the default ad-hoc signature can make macOS ask again. Build with `CODESIGN_IDENTITY` (see [Compile](#1-compile)) to keep grants across rebuilds.
 
