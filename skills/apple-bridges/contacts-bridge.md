@@ -45,48 +45,96 @@ Show full details for a contact, including address, birthday, and notes.
 Add a new contact.
 
 ```bash
-~/.claude/contacts-bridge add <firstName> <lastName> [phone] [email]
+~/.claude/contacts-bridge add <firstName> [lastName] [phone] [email] [options...]
 ```
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `firstName` | Yes | First name |
-| `lastName` | Yes | Last name |
+| `lastName` | No | Last name — a contact may have a given name only |
 | `phone` | No | Phone number (saved as mobile) |
 | `email` | No | Email address (saved as work) |
+
+| Option | Description |
+|--------|-------------|
+| `--phone <v>` | Phone number; wins over the positional one |
+| `--email <v>` | Email address; wins over the positional one |
+| `--company <v>` | Company / organisation |
+| `--jobtitle <v>` | Job title |
+| `--birthday <v>` | `YYYY-MM-DD`, `DD.MM.YYYY`, or `MM-DD` when the year is unknown |
+| `--street`, `--zip`, `--city`, `--country` | Postal address; at least one is enough |
+| `--label <l>` | Label for the phone, email and address of this call |
+| `--note <v>` | Note — **fails**, see the caveat under `update` |
 
 ```bash
 # Name only
 ~/.claude/contacts-bridge add "Alex" "Schmidt"
 
-# With phone and email
+# With phone and email, positional as before
 ~/.claude/contacts-bridge add "Alex" "Schmidt" "+49 123 456789" "alex@example.com"
+
+# The full form
+~/.claude/contacts-bridge add "Alex" "Schmidt" --company "ACME GmbH" --jobtitle "Head of Eng" \
+    --phone "+49 123 456789" --birthday "1980-03-07" \
+    --street "Teststr. 1" --zip "80331" --city "München" --country "Deutschland" --label work
+
+# Company contact without a last name
+~/.claude/contacts-bridge add "Rezeption" --company "Praxis Dr. Meier" --phone "+49 89 123456"
 ```
+
+An unknown `--flag` is an error rather than a value, so a typo never lands inside a name.
 
 ### update
 
-Add a phone or email to a contact. **Appends** — existing values are kept.
+Change one field of a contact. Anything a contact can have several of is **appended**; a field that exists once is **set**.
 
 ```bash
 ~/.claude/contacts-bridge update <name> phone <value> [label]
 ~/.claude/contacts-bridge update <name> email <value> [label]
+~/.claude/contacts-bridge update <name> company <value>
+~/.claude/contacts-bridge update <name> jobtitle <value>
+~/.claude/contacts-bridge update <name> birthday <value>
+~/.claude/contacts-bridge update <name> note <text>
+~/.claude/contacts-bridge update <name> address --street <v> --zip <v> --city <v> --country <v> [--label <l>]
 ```
+
+| Field | Behaviour | Notes |
+|-------|-----------|-------|
+| `phone` | append | label defaults to `mobile` |
+| `email` | append | label defaults to `home` |
+| `address` | append | built from the flags; label defaults to `home` |
+| `company` (or `organization`) | set | one per contact |
+| `jobtitle` (or `position`, `title`) | set | one per contact |
+| `birthday` | set | `YYYY-MM-DD`, `DD.MM.YYYY`, or `MM-DD` without a year |
+| `note` | — | refused, see below |
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `name` | Yes | Contact name |
-| `phone`/`email` | Yes | Field to add to |
-| `value` | Yes | Value to append |
-| `label` | No | `home`/`work`/`mobile`/`main`/`other` or a custom label. Default: `home` (email), `mobile` (phone) |
+| `value` | Yes, except for `address` | Value to append or set |
+| `label` | No | `home`/`work`/`mobile`/`main`/`other` or a custom label |
 
 ```bash
 ~/.claude/contacts-bridge update "Alex Schmidt" phone "+49 987 654321"
 ~/.claude/contacts-bridge update "Alex Schmidt" email "alex.new@example.com" work
+~/.claude/contacts-bridge update "Alex Schmidt" company "Neue Firma AG"
+~/.claude/contacts-bridge update "Alex Schmidt" jobtitle "CTO"
+~/.claude/contacts-bridge update "Alex Schmidt" birthday "07.03.1980"
+~/.claude/contacts-bridge update "Alex Schmidt" address --street "Zweitweg 9" --zip "10115" --city "Berlin" --label home
 ```
 
-**Note:** Appends without touching existing values, so a contact keeps all its
-numbers/addresses. Idempotent — a value already present (case-insensitive for
-email) is a no-op. To change or drop a value, use `remove` (below).
+**Appending never touches existing values,** so a contact keeps all its numbers and
+addresses. Idempotent — a value already present is a no-op (case-insensitive for
+email, whitespace-insensitive for phone, compared on the joined line for an
+address). To change or drop a phone or email, use `remove` (below).
+
+> **`note` does not work, and cannot be made to.** Since macOS 10.15 the note field
+> requires the `com.apple.developer.contacts.notes` entitlement, which Apple grants
+> per application — an ad-hoc signed CLI cannot carry it. `update … note` and
+> `add --note` fail with exit 1 and name the entitlement. With `add --note` the
+> contact and every other field are still written; only the note is skipped. Put
+> the information in a Note via `notes-bridge` instead, or in the contact's job
+> title / company if it belongs there.
 
 ### remove
 

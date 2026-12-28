@@ -209,6 +209,91 @@ check        "delete missing arg: exits 1"     1  "$KB" delete
 check        "birthdays-upcoming missing arg: exits 1" 1 "$KB" birthdays-upcoming
 check        "unknown command: exits 1"        1  "$KB" xyzzy
 
+# Write round trip for the fields added on 28.12.2026, in a throwaway contact of
+# our own. The name is deliberately unmistakable, and the contact is removed at
+# the end — also if the script is interrupted (trap).
+KB_NAME="zz-bridge-selftest-$$"
+kb_cleanup() { "$KB" delete "$KB_NAME" --force >/dev/null 2>&1; }
+trap kb_cleanup EXIT INT TERM
+if "$KB" add "$KB_NAME" "Throwaway" --company "ACME GmbH" --jobtitle "Head of Nothing" \
+        --birthday "1980-03-07" --street "Teststr. 1" --zip "80331" --city "München" \
+        --country "Deutschland" --label work >/dev/null 2>&1; then
+    check_contains "add --company: reads back"      "ACME GmbH"       "$KB" show "$KB_NAME"
+    check_contains "add --jobtitle: reads back"     "Head of Nothing" "$KB" show "$KB_NAME"
+    check_contains "add --birthday: reads back"     "7.3.1980"        "$KB" show "$KB_NAME"
+    check_contains "add address flags: read back"   "Teststr. 1"      "$KB" show "$KB_NAME"
+    check_contains "address keeps its label"        "work"            "$KB" show "$KB_NAME"
+
+    check          "update company: exits 0"        0  "$KB" update "$KB_NAME" company "Neue Firma AG"
+    check_contains "update company: reads back"     "Neue Firma AG"   "$KB" show "$KB_NAME"
+    check          "update jobtitle: exits 0"       0  "$KB" update "$KB_NAME" jobtitle "CTO"
+    check_contains "update jobtitle: reads back"    "CTO"             "$KB" show "$KB_NAME"
+    check          "update birthday dotted: exits 0" 0 "$KB" update "$KB_NAME" birthday "24.12.1979"
+    check_contains "update birthday: reads back"    "24.12.1979"      "$KB" show "$KB_NAME"
+    check          "update birthday year-less: exits 0" 0 "$KB" update "$KB_NAME" birthday "12-24"
+    check          "update invalid birthday: exits 1"   1 "$KB" update "$KB_NAME" birthday "garbage"
+
+    # A second address must be appended, never replace the first one.
+    check          "append a second address: exits 0" 0 "$KB" update "$KB_NAME" address \
+                       --street "Zweitweg 9" --zip "10115" --city "Berlin" --label home
+    check_contains "second address is there"        "Zweitweg 9"      "$KB" show "$KB_NAME"
+    check_contains "first address survived"         "Teststr. 1"      "$KB" show "$KB_NAME"
+    check_contains "a duplicate address is a no-op" "already present" "$KB" update "$KB_NAME" address \
+                       --street "Zweitweg 9" --zip "10115" --city "Berlin" --label home
+
+    check          "unknown option: exits 1"        1  "$KB" update "$KB_NAME" company "X" --bogus y
+    check          "option without a value: exits 1" 1 "$KB" update "$KB_NAME" address --street
+    check          "address without a field: exits 1" 1 "$KB" update "$KB_NAME" address --label work
+    check          "unknown update field: exits 1"  1  "$KB" update "$KB_NAME" xyzzy "v"
+    # Notes need com.apple.developer.contacts.notes, which an ad-hoc signed binary
+    # cannot hold. It has to fail cleanly, not abort the process (signal 6).
+    check          "note refuses with exit 1, not a crash" 1 "$KB" update "$KB_NAME" note "n"
+    if "$KB" update "$KB_NAME" note "n" 2>&1 | grep -q "entitlement"; then
+        echo -e "  ${green}✓${reset} note names the entitlement"; PASS=$((PASS + 1))
+    else
+        echo -e "  ${red}✗${reset} note names the entitlement"; FAIL=$((FAIL + 1))
+    fi
+    kb_cleanup
+    check_contains "throwaway contact is gone"      "No contacts"     "$KB" search "$KB_NAME"
+else
+    echo "  (skipped contacts write round trip: could not create a test contact)"
+fi
+trap - EXIT INT TERM
+
+# ─── calls-bridge ────────────────────────────────────────────────
+
+echo ""
+echo "calls-bridge"
+echo "────────────"
+
+CA="$BRIDGE_DIR/calls-bridge"
+
+# Read-only by construction: there is no command that writes, so everything here
+# is a read or an argument check.
+check          "recent: exits 0"                 0  "$CA" recent 5
+check          "recent default count: exits 0"   0  "$CA" recent
+check          "today: exits 0"                  0  "$CA" today
+check          "missed: exits 0"                 0  "$CA" missed 30
+check          "missed default days: exits 0"    0  "$CA" missed
+check_contains "search nonexistent: no results"  "No calls matching" "$CA" search "xyzzy_nonexistent_42"
+check          "from unknown contact: exits 1"   1  "$CA" from "xyzzy_nonexistent_42"
+check          "search missing arg: exits 1"     1  "$CA" search
+check          "from missing arg: exits 1"       1  "$CA" from
+check          "recent 0: exits 1"               1  "$CA" recent 0
+check          "missed 0: exits 1"               1  "$CA" missed 0
+check          "unknown command: exits 1"        1  "$CA" xyzzy
+# A direction has to be one of three words, and every row carries a service tag.
+if "$CA" recent 20 2>/dev/null | grep -qE "(in|out|missed) +"; then
+    echo -e "  ${green}✓${reset} recent: rows carry a direction"; PASS=$((PASS + 1))
+else
+    echo -e "  ${red}✗${reset} recent: rows carry a direction"; FAIL=$((FAIL + 1))
+fi
+if "$CA" recent 20 2>/dev/null | grep -qE "\[(Phone|FaceTime( Video| Audio)?)\]"; then
+    echo -e "  ${green}✓${reset} recent: rows carry a service tag"; PASS=$((PASS + 1))
+else
+    echo -e "  ${red}✗${reset} recent: rows carry a service tag"; FAIL=$((FAIL + 1))
+fi
+
 # ─── notes-bridge ────────────────────────────────────────────────
 
 echo ""
@@ -359,6 +444,9 @@ check_contains "tool refuses empty args"           'No command given'           
 
 # #7 follow-up — tmux is split like every other bridge. `write` types into any pane, so it
 # stays alone on the write side and reading a pane no longer needs that approval.
+check_contains "tools/list: lists calls_read"      '"name":"calls_read"'  mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+check_lacks    "tools/list: has no calls_write"    '"name":"calls_write"' mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+check_contains "calls_read runs the bridge"        'call'                 mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calls_read","arguments":{"args":["recent","3"]}}}'
 check_contains "tools/list: lists tmux_read"       '"name":"tmux_read"'   mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 check_contains "tmux_read refuses write"           'belongs to tmux_write' mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tmux_read","arguments":{"args":["write"]}}}'
 check_contains "tmux_write refuses snapshot"       'belongs to tmux_read'  mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tmux_write","arguments":{"args":["snapshot"]}}}'

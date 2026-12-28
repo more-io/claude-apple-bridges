@@ -67,6 +67,11 @@ swiftc -O messages-bridge.swift -o ~/.claude/messages-bridge -framework Contacts
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker /tmp/messages-info.plist
 codesign --force --sign - --identifier com.claude.messages-bridge ~/.claude/messages-bridge
 
+# Call history (read-only; needs Full Disk Access for the terminal)
+swiftc -O calls-bridge.swift -o ~/.claude/calls-bridge -framework Contacts -lsqlite3 \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker /tmp/contacts-info.plist
+codesign --force --sign - --identifier com.claude.calls-bridge ~/.claude/calls-bridge
+
 # MCP server for Claude Desktop (no plist needed, optional)
 swiftc -O apple-bridges-mcp.swift -o ~/.claude/apple-bridges-mcp
 codesign --force --sign - --identifier com.claude.apple-bridges-mcp ~/.claude/apple-bridges-mcp
@@ -86,6 +91,7 @@ codesign --force --sign - --identifier com.claude.apple-bridges-mcp ~/.claude/ap
 ~/.claude/mail-bridge accounts
 ~/.claude/tmux-bridge sessions
 ~/.claude/messages-bridge chats 5
+~/.claude/calls-bridge recent 5
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ~/.claude/apple-bridges-mcp
 ```
 
@@ -219,6 +225,65 @@ Trash.
 What works: re-query after every single delete, take one hit, verify on that
 same object that it is the one you want, delete it, query again. Never collect
 first and delete later, and never delete what you have not just checked.
+
+## contacts-bridge: notes need an entitlement we cannot have
+
+`update … note` and `add --note` fail on purpose. Since macOS 10.15 the note field
+needs `com.apple.developer.contacts.notes`, which Apple grants per application —
+an ad-hoc signed CLI will never carry it. Two traps if you touch this:
+
+1. **The fetch does not throw.** Asking for `CNContactNoteKey` without the
+   entitlement returns the contact happily, just without the key. `setNote` then
+   raises `CNPropertyNotFetchedException`, an Objective-C exception Swift cannot
+   catch: the process dies with signal 6 and exit 134. So check
+   `isKeyAvailable(CNContactNoteKey)` **before** writing, which is what
+   `setContactNote` does.
+2. **Never put the note key into `fetchKeys`.** It would travel into every read
+   command and take `search`, `show` and all of `update` down with it.
+
+`add --note` writes the contact first and attempts the note afterwards, so a
+rejected note never costs the rest of the record. test.sh asserts exit 1 and that
+the message names the entitlement — if that ever turns into 134, point 1 broke.
+
+## contacts-bridge: append or set
+
+Phones, emails and postal addresses are lists in Contacts, so they are appended
+and an identical value is a no-op (addresses compare on the joined line). Company,
+job title and birthday exist once per contact and are set. Keep that split when
+you add a field: replacing a list silently drops data, and the bridge was already
+fixed once for exactly that.
+
+## calls-bridge: reading CallHistory.storedata
+
+Read-only, same shape as messages-bridge, but the store differs in three ways
+worth knowing before you change a query:
+
+- **`ZDATE` is a FLOAT of seconds** since the Apple epoch (2001-01-01), not the
+  nanosecond integer `chat.db` uses. `Date(timeIntervalSinceReferenceDate:)`
+  takes it directly; there is no magnitude test to do.
+- **Direction comes from two columns.** `ZORIGINATED = 1` means outgoing.
+  `ZANSWERED` records whether *this* side picked up, so it is 0 on every outgoing
+  row — on this machine the pairs are (0,0) 246, (0,1) 760, (1,0) 581 and (1,1)
+  never. "Missed" therefore only ever means incoming and unanswered; reading
+  `ZANSWERED = 0` alone would brand every outgoing call as missed.
+- **The service needs both `ZSERVICE_PROVIDER` and `ZCALLTYPE`.** Provider splits
+  Telephony from FaceTime; inside FaceTime, call type 8 is video and 16 is audio.
+  That mapping is inferred from this machine's data, not from documentation, so
+  an unknown type falls back to plain `FaceTime` rather than guessing.
+
+Opening the live file read-only sees WAL content — today's calls show up without
+copying the three files anywhere. Do not "fix" this by copying the store to a temp
+directory; that was tried and is only slower.
+
+`ZNAME` is practically always empty (4 of 1587 rows), so names come from Contacts
+by matching the last 9 digits, exactly as messages-bridge does. Missing Contacts
+access is not fatal: `contactIndex()` returns an empty map and every call still
+lists with its number.
+
+The bridge has no write side at all, so the MCP registry carries an empty write
+array and `tools()` emits `calls_read` only. test.sh asserts that `calls_write`
+does **not** exist — if a writing command is ever added, that test is the one that
+will tell you to think about the split first.
 
 ## messages-bridge: Reading chat.db
 

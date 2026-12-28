@@ -7,8 +7,16 @@
 //   contacts-bridge search <query>                                  - Search by name, email or phone
 //   contacts-bridge show <name>                                     - Show full details for a contact
 //   contacts-bridge add <firstName> <lastName> [phone] [email]      - Add a new contact
+//   contacts-bridge add <firstName> <lastName> [--phone <v>] [--email <v>] [--company <v>]
+//                   [--jobtitle <v>] [--birthday <v>] [--note <v>] [--street <v>]
+//                   [--zip <v>] [--city <v>] [--country <v>] [--label <l>]
 //   contacts-bridge update <name> phone <value> [label]            - Add a phone (append, keeps existing)
 //   contacts-bridge update <name> email <value> [label]            - Add an email (append, keeps existing)
+//   contacts-bridge update <name> company|jobtitle <value>          - Set company / job title (single-valued)
+//   contacts-bridge update <name> birthday <value>                  - Set birthday (YYYY-MM-DD, DD.MM.YYYY or MM-DD)
+//   contacts-bridge update <name> note <value>                      - Set the note (needs an Apple entitlement)
+//   contacts-bridge update <name> address --street … --zip … --city … --country … [--label <l>]
+//                                                                   - Append a postal address
 //   contacts-bridge remove <name> phone|email <value>               - Remove a matching phone/email
 //   contacts-bridge delete <name> [--force]                         - Delete a contact
 //   contacts-bridge birthdays-today                                 - Contacts with birthday today
@@ -34,18 +42,113 @@ let fetchKeys: [CNKeyDescriptor] = [
     CNContactGivenNameKey as CNKeyDescriptor,
     CNContactFamilyNameKey as CNKeyDescriptor,
     CNContactOrganizationNameKey as CNKeyDescriptor,
+    CNContactJobTitleKey as CNKeyDescriptor,
     CNContactPhoneNumbersKey as CNKeyDescriptor,
     CNContactEmailAddressesKey as CNKeyDescriptor,
     CNContactBirthdayKey as CNKeyDescriptor,
     CNContactPostalAddressesKey as CNKeyDescriptor,
 ]
 
+// CNContactNoteKey is deliberately NOT in fetchKeys. Since macOS 10.15 reading or
+// writing it needs com.apple.developer.contacts.notes, an entitlement Apple grants
+// per application — ad-hoc signing cannot produce it. Asking for the key without it
+// makes the whole fetch fail, which would take every other command down with it, so
+// the note path asks separately and reports the refusal on its own.
+let fetchKeysWithNote: [CNKeyDescriptor] = fetchKeys + [CNContactNoteKey as CNKeyDescriptor]
+
+// MARK: - Option Parsing
+
+/// Splits arguments into positional values and named options. Every known flag
+/// takes the next argument as its value. An unknown `--flag` is an error rather
+/// than a positional value, so a typo never ends up silently inside a name.
+struct ParsedOptions {
+    var positional: [String] = []
+    var options: [String: String] = [:]
+}
+
+struct OptionError: Error { let message: String }
+
+func parseOptions(_ argv: [String], from index: Int, known: Set<String>) -> Result<ParsedOptions, OptionError> {
+    var parsed = ParsedOptions()
+    var i = index
+    while i < argv.count {
+        let arg = argv[i]
+        if arg.hasPrefix("--") {
+            guard known.contains(arg) else {
+                return .failure(OptionError(message: "Unknown option '\(arg)'. Known: \(known.sorted().joined(separator: ", "))"))
+            }
+            guard i + 1 < argv.count else { return .failure(OptionError(message: "\(arg) needs a value.")) }
+            parsed.options[arg] = argv[i + 1]
+            i += 2
+        } else {
+            parsed.positional.append(arg)
+            i += 1
+        }
+    }
+    return .success(parsed)
+}
+
+/// Accepts YYYY-MM-DD, DD.MM.YYYY and a year-less MM-DD / --MM-DD, which is how
+/// Contacts stores a birthday whose year is unknown.
+func parseBirthday(_ raw: String) -> DateComponents? {
+    let value = raw.hasPrefix("--") ? String(raw.dropFirst(2)) : raw
+    var components = DateComponents()
+    let iso = value.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+    let dotted = value.split(separator: ".", omittingEmptySubsequences: true).map(String.init)
+
+    if iso.count == 3, let y = Int(iso[0]), let m = Int(iso[1]), let d = Int(iso[2]) {
+        components.year = y; components.month = m; components.day = d
+    } else if iso.count == 2, let m = Int(iso[0]), let d = Int(iso[1]) {
+        components.month = m; components.day = d
+    } else if dotted.count == 3, let d = Int(dotted[0]), let m = Int(dotted[1]), let y = Int(dotted[2]) {
+        components.year = y; components.month = m; components.day = d
+    } else {
+        return nil
+    }
+    guard let month = components.month, (1...12).contains(month),
+          let day = components.day, (1...31).contains(day) else { return nil }
+    return components
+}
+
+/// Builds a postal address from the address flags. Returns nil when none were
+/// given; an address with every field empty is never written.
+func postalAddress(from options: [String: String]) -> CNMutablePostalAddress? {
+    let street = options["--street"], zip = options["--zip"]
+    let city = options["--city"], country = options["--country"]
+    guard street != nil || zip != nil || city != nil || country != nil else { return nil }
+    let address = CNMutablePostalAddress()
+    address.street = street ?? ""
+    address.postalCode = zip ?? ""
+    address.city = city ?? ""
+    address.country = country ?? ""
+    return address
+}
+
+func addressLine(_ a: CNPostalAddress) -> String {
+    [a.street, a.postalCode, a.city, a.country].filter { !$0.isEmpty }.joined(separator: ", ")
+}
+
+/// Maps a user-supplied label to a generic Contacts label (addresses and the
+/// like), passing custom labels through unchanged.
+func mapGenericLabel(_ label: String?) -> String? {
+    guard let raw = label else { return nil }
+    switch raw.lowercased() {
+    case "home": return CNLabelHome
+    case "work": return CNLabelWork
+    case "other": return CNLabelOther
+    default: return raw
+    }
+}
+
 func fullName(_ contact: CNContact) -> String {
     "\(contact.givenName) \(contact.familyName)".trimmingCharacters(in: .whitespaces)
 }
 
 func formatContact(_ contact: CNContact, detailed: Bool = false) {
-    let org = contact.organizationName.isEmpty ? "" : " (\(contact.organizationName))"
+    // Job title and company read as one line: "Jane Roe (Head of Eng, ACME)".
+    let role = contact.isKeyAvailable(CNContactJobTitleKey) ? contact.jobTitle : ""
+    let parts = [role, contact.organizationName].filter { !$0.isEmpty }
+    let org = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
     print("\(fullName(contact))\(org)")
 
     for phone in contact.phoneNumbers {
@@ -63,14 +166,12 @@ func formatContact(_ contact: CNContact, detailed: Bool = false) {
             print("  📝 \(contact.note)")
         }
         if let bday = contact.birthday, let day = bday.day, let month = bday.month {
-            let year = bday.year.map { " \($0)" } ?? ""
+            let year = bday.year.map { "\($0)" } ?? ""
             print("  🎂 \(day).\(month).\(year)")
         }
         for address in contact.postalAddresses {
-            let a = address.value
-            let line = [a.street, a.postalCode, a.city, a.country]
-                .filter { !$0.isEmpty }.joined(separator: ", ")
-            print("  🏠 \(line)")
+            let label = address.label.map { CNLabeledValue<NSString>.localizedString(forLabel: $0) } ?? ""
+            print("  🏠 \(addressLine(address.value))\(label.isEmpty ? "" : "  [\(label)]")")
         }
     }
 }
@@ -104,16 +205,39 @@ func showContact(name: String) {
     }
 }
 
-func addContact(firstName: String, lastName: String, phone: String?, email: String?) {
+/// Creates a contact. `phone`/`email` keep the original positional form working;
+/// everything else arrives through the named options. A note is only attempted
+/// when one was asked for, because it needs an entitlement we do not have — and
+/// a contact is never silently dropped over it: name and all other fields are
+/// saved first, the note is reported separately.
+func addContact(firstName: String, lastName: String, phone: String?, email: String?,
+                options: [String: String] = [:]) {
     let contact = CNMutableContact()
     contact.givenName = firstName
     contact.familyName = lastName
+
+    let label = options["--label"]
     if let phone {
-        contact.phoneNumbers = [CNLabeledValue(label: CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: phone))]
+        contact.phoneNumbers = [CNLabeledValue(label: mapPhoneLabel(label) ?? CNLabelPhoneNumberMobile,
+                                               value: CNPhoneNumber(stringValue: phone))]
     }
     if let email {
-        contact.emailAddresses = [CNLabeledValue(label: CNLabelWork, value: email as NSString)]
+        contact.emailAddresses = [CNLabeledValue(label: mapEmailLabel(label) ?? CNLabelWork,
+                                                 value: email as NSString)]
     }
+    if let company = options["--company"] { contact.organizationName = company }
+    if let jobtitle = options["--jobtitle"] { contact.jobTitle = jobtitle }
+    if let raw = options["--birthday"] {
+        guard let components = parseBirthday(raw) else {
+            fputs("Invalid birthday '\(raw)'. Use YYYY-MM-DD, DD.MM.YYYY or MM-DD.\n", stderr); exit(1)
+        }
+        contact.birthday = components
+    }
+    if let address = postalAddress(from: options) {
+        contact.postalAddresses = [CNLabeledValue(label: mapGenericLabel(label) ?? CNLabelHome,
+                                                  value: address)]
+    }
+
     let saveRequest = CNSaveRequest()
     saveRequest.add(contact, toContainerWithIdentifier: nil)
     do {
@@ -121,6 +245,51 @@ func addContact(firstName: String, lastName: String, phone: String?, email: Stri
         print("Added contact: \(firstName) \(lastName)".trimmingCharacters(in: .whitespaces))
     } catch {
         fputs("Error saving contact: \(error.localizedDescription)\n", stderr); exit(1)
+    }
+
+    if let note = options["--note"] {
+        // The success line above is on stdout, the note's refusal on stderr —
+        // without a flush the two arrive out of order in a terminal.
+        fflush(stdout)
+        setContactNote(name: "\(firstName) \(lastName)".trimmingCharacters(in: .whitespaces), note: note)
+    }
+}
+
+/// Writes a contact's note. Separate from the other fields because
+/// com.apple.developer.contacts.notes is an Apple-granted entitlement that an
+/// ad-hoc signed CLI cannot carry: the fetch for the note key already fails. The
+/// failure is reported as what it is instead of being passed off as an error of
+/// the caller's making.
+func setContactNote(name: String, note: String) {
+    let predicate = CNContact.predicateForContacts(matchingName: name)
+    do {
+        let contacts = try store.unifiedContacts(matching: predicate, keysToFetch: fetchKeysWithNote)
+        guard let contact = contacts.first else {
+            fputs("Contact '\(name)' not found.\n", stderr); exit(1)
+        }
+        // The fetch does NOT throw when the entitlement is missing — it quietly
+        // returns the contact without the note key, and `setNote` then raises an
+        // Objective-C exception that Swift cannot catch (the process aborts with
+        // signal 6). So the key has to be checked before it is touched.
+        guard contact.isKeyAvailable(CNContactNoteKey) else {
+            fputs("Cannot write the note: macOS restricts contact notes to apps holding "
+                  + "the com.apple.developer.contacts.notes entitlement, which Apple grants "
+                  + "per application — an ad-hoc signed CLI cannot carry it. Every other "
+                  + "field was written; only the note was skipped.\n", stderr)
+            exit(1)
+        }
+        guard let mutable = contact.mutableCopy() as? CNMutableContact else { exit(1) }
+        mutable.note = note
+        let saveRequest = CNSaveRequest()
+        saveRequest.update(mutable)
+        try store.execute(saveRequest)
+        print("Set note for \(fullName(contact))")
+    } catch {
+        fputs("Cannot write the note: macOS restricts contact notes to apps holding "
+              + "the com.apple.developer.contacts.notes entitlement, which Apple grants "
+              + "per application and an ad-hoc signed binary cannot have.\n"
+              + "Underlying error: \(error.localizedDescription)\n", stderr)
+        exit(1)
     }
 }
 
@@ -156,7 +325,8 @@ func mapPhoneLabel(_ label: String?) -> String? {
 /// mobile (phone) / home (email). This intentionally never replaces the whole
 /// list — the previous replace-semantics silently dropped a contact's other
 /// numbers/addresses.
-func updateContact(name: String, field: String, value: String, label: String?) {
+func updateContact(name: String, field: String, value: String, label: String?,
+                   options: [String: String] = [:]) {
     do {
         let contacts = try findContacts(matching: name)
         guard let contact = contacts.first else {
@@ -188,14 +358,56 @@ func updateContact(name: String, field: String, value: String, label: String?) {
             let emailLabel = mapEmailLabel(label) ?? CNLabelHome
             mutable.emailAddresses.append(
                 CNLabeledValue(label: emailLabel, value: value as NSString))
+
+        // Company and job title are single-valued in Contacts — there is no list
+        // to append to, so these set. Everything multi-valued keeps appending.
+        case "company", "organization":
+            if mutable.organizationName == value {
+                print("Company already set for \(fullName(contact)): \(value)"); return
+            }
+            mutable.organizationName = value
+        case "jobtitle", "position", "title":
+            if mutable.jobTitle == value {
+                print("Job title already set for \(fullName(contact)): \(value)"); return
+            }
+            mutable.jobTitle = value
+
+        case "birthday":
+            guard let components = parseBirthday(value) else {
+                fputs("Invalid birthday '\(value)'. Use YYYY-MM-DD, DD.MM.YYYY or MM-DD.\n", stderr)
+                exit(1)
+            }
+            mutable.birthday = components
+
+        case "address":
+            guard let address = postalAddress(from: options) else {
+                fputs("address needs at least one of --street, --zip, --city, --country.\n", stderr)
+                exit(1)
+            }
+            let incoming = addressLine(address)
+            if mutable.postalAddresses.contains(where: { addressLine($0.value) == incoming }) {
+                print("Address already present for \(fullName(contact)): \(incoming)"); return
+            }
+            mutable.postalAddresses.append(
+                CNLabeledValue(label: mapGenericLabel(label) ?? CNLabelHome, value: address))
+
         default:
-            fputs("Unknown field '\(field)'. Use 'phone' or 'email'.\n", stderr); exit(1)
+            fputs("Unknown field '\(field)'. Use phone, email, company, jobtitle, "
+                  + "birthday, address or note.\n", stderr)
+            exit(1)
         }
 
         let saveRequest = CNSaveRequest()
         saveRequest.update(mutable)
         try store.execute(saveRequest)
-        print("Added \(field) for \(fullName(contact)): \(value)")
+
+        switch field.lowercased() {
+        case "company", "organization":        print("Set company for \(fullName(contact)): \(value)")
+        case "jobtitle", "position", "title":  print("Set job title for \(fullName(contact)): \(value)")
+        case "birthday":                       print("Set birthday for \(fullName(contact)): \(value)")
+        case "address":                         print("Added address for \(fullName(contact)): \(value)")
+        default:                                print("Added \(field) for \(fullName(contact)): \(value)")
+        }
     } catch {
         fputs("Error: \(error.localizedDescription)\n", stderr); exit(1)
     }
@@ -352,9 +564,16 @@ guard args.count >= 2 else {
     print("Usage:")
     print("  contacts-bridge search <query>")
     print("  contacts-bridge show <name>")
-    print("  contacts-bridge add <firstName> <lastName> [phone] [email]")
+    print("  contacts-bridge add <firstName> [lastName] [phone] [email]")
+    print("            [--phone <v>] [--email <v>] [--company <v>] [--jobtitle <v>]")
+    print("            [--birthday <v>] [--note <v>] [--label <l>]")
+    print("            [--street <v>] [--zip <v>] [--city <v>] [--country <v>]")
     print("  contacts-bridge update <name> phone <value> [label]   (append, keeps existing)")
     print("  contacts-bridge update <name> email <value> [label]   (append, keeps existing)")
+    print("  contacts-bridge update <name> company|jobtitle <value>   (set, single-valued)")
+    print("  contacts-bridge update <name> birthday <YYYY-MM-DD|DD.MM.YYYY|MM-DD>")
+    print("  contacts-bridge update <name> note <text>             (needs an Apple entitlement)")
+    print("  contacts-bridge update <name> address --street <v> --zip <v> --city <v> --country <v> [--label <l>]")
     print("  contacts-bridge remove <name> phone|email <value>")
     print("  contacts-bridge delete <name> [--force]")
     print("  contacts-bridge birthdays-today")
@@ -388,15 +607,65 @@ case "show":
     showContact(name: args[2])
 
 case "add":
-    guard args.count >= 4 else { fputs("Usage: contacts-bridge add <firstName> <lastName> [phone] [email]\n", stderr); exit(1) }
-    let phone = args.count >= 5 ? args[4] : nil
-    let email = args.count >= 6 ? args[5] : nil
-    addContact(firstName: args[2], lastName: args[3], phone: phone, email: email)
+    let addUsage = """
+    Usage: contacts-bridge add <firstName> [lastName] [phone] [email]
+                 [--phone <v>] [--email <v>] [--company <v>] [--jobtitle <v>]
+                 [--birthday <YYYY-MM-DD|DD.MM.YYYY|MM-DD>] [--note <v>]
+                 [--street <v>] [--zip <v>] [--city <v>] [--country <v>] [--label <l>]
+
+    """
+    guard args.count >= 3, !args[2].hasPrefix("--") else { fputs(addUsage, stderr); exit(1) }
+    // A contact may have a given name only, so a flag in third position means
+    // "no last name" rather than a last name called "--company".
+    let hasLastName = args.count >= 4 && !args[3].hasPrefix("--")
+    let addLastName = hasLastName ? args[3] : ""
+    let addOptions: Set<String> = ["--phone", "--email", "--company", "--jobtitle", "--birthday",
+                                   "--note", "--street", "--zip", "--city", "--country", "--label"]
+    switch parseOptions(args, from: hasLastName ? 4 : 3, known: addOptions) {
+    case .failure(let message):
+        fputs("\(message.message)\n\n\(addUsage)", stderr); exit(1)
+    case .success(let parsed):
+        // The positional [phone] [email] form keeps working; a flag wins over it.
+        let phone = parsed.options["--phone"] ?? parsed.positional.first
+        let email = parsed.options["--email"] ?? (parsed.positional.count >= 2 ? parsed.positional[1] : nil)
+        addContact(firstName: args[2], lastName: addLastName, phone: phone, email: email,
+                   options: parsed.options)
+    }
 
 case "update":
-    guard args.count >= 5 else { fputs("Usage: contacts-bridge update <name> phone|email <value> [label]\n", stderr); exit(1) }
-    let updateLabel = args.count >= 6 ? args[5] : nil
-    updateContact(name: args[2], field: args[3], value: args[4], label: updateLabel)
+    let updateUsage = """
+    Usage: contacts-bridge update <name> phone|email <value> [label]      (append)
+           contacts-bridge update <name> company|jobtitle <value>         (set)
+           contacts-bridge update <name> birthday <YYYY-MM-DD|DD.MM.YYYY|MM-DD>
+           contacts-bridge update <name> note <text>
+           contacts-bridge update <name> address --street <v> --zip <v> --city <v> --country <v> [--label <l>]
+
+    """
+    guard args.count >= 4 else { fputs(updateUsage, stderr); exit(1) }
+    let updateField = args[3].lowercased()
+    switch parseOptions(args, from: 4, known: ["--street", "--zip", "--city", "--country", "--label"]) {
+    case .failure(let message):
+        fputs("\(message.message)\n\n\(updateUsage)", stderr); exit(1)
+    case .success(let parsed):
+        let updateLabel = parsed.options["--label"]
+            ?? (parsed.positional.count >= 2 ? parsed.positional[1] : nil)
+        if updateField == "address" {
+            // An address comes entirely from flags — there is no positional value.
+            guard let address = postalAddress(from: parsed.options) else {
+                fputs("address needs at least one of --street, --zip, --city, --country.\n\n\(updateUsage)", stderr)
+                exit(1)
+            }
+            updateContact(name: args[2], field: updateField, value: addressLine(address),
+                          label: updateLabel, options: parsed.options)
+        } else if updateField == "note" {
+            guard let note = parsed.positional.first else { fputs(updateUsage, stderr); exit(1) }
+            setContactNote(name: args[2], note: note)
+        } else {
+            guard let value = parsed.positional.first else { fputs(updateUsage, stderr); exit(1) }
+            updateContact(name: args[2], field: updateField, value: value,
+                          label: updateLabel, options: parsed.options)
+        }
+    }
 
 case "remove":
     guard args.count >= 5 else { fputs("Usage: contacts-bridge remove <name> phone|email <value>\n", stderr); exit(1) }
