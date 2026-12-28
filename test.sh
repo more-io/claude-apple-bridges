@@ -213,7 +213,11 @@ check        "unknown command: exits 1"        1  "$KB" xyzzy
 # our own. The name is deliberately unmistakable, and the contact is removed at
 # the end — also if the script is interrupted (trap).
 KB_NAME="zz-bridge-selftest-$$"
-kb_cleanup() { "$KB" delete "$KB_NAME" --force >/dev/null 2>&1; }
+kb_cleanup() {
+    "$KB" show "$KB_NAME" 2>/dev/null | sed -n 's/.*{id:\([^}]*\)}.*/\1/p' | while read -r id; do
+        [ -n "$id" ] && "$KB" delete "{id:$id}" --force >/dev/null 2>&1
+    done
+}
 trap kb_cleanup EXIT INT TERM
 if "$KB" add "$KB_NAME" "Throwaway" --company "ACME GmbH" --jobtitle "Head of Nothing" \
         --birthday "1980-03-07" --street "Teststr. 1" --zip "80331" --city "München" \
@@ -245,6 +249,33 @@ if "$KB" add "$KB_NAME" "Throwaway" --company "ACME GmbH" --jobtitle "Head of No
     check          "option without a value: exits 1" 1 "$KB" update "$KB_NAME" address --street
     check          "address without a field: exits 1" 1 "$KB" update "$KB_NAME" address --label work
     check          "unknown update field: exits 1"  1  "$KB" update "$KB_NAME" xyzzy "v"
+
+    # The name itself is settable since 28.12.2026 — a contact added with only a
+    # given name could not be completed from here before.
+    check          "update lastname: exits 0"       0  "$KB" update "$KB_NAME" lastname "Renamed"
+    check_contains "update lastname: reads back"    "Renamed"  "$KB" show "$KB_NAME"
+    check          "update firstname: exits 0"      0  "$KB" update "$KB_NAME" firstname "$KB_NAME"
+    # `show` prints the id, and that token has to work in place of the name.
+    KB_ID=$("$KB" show "$KB_NAME" 2>/dev/null | sed -n 's/.*{id:\([^}]*\)}.*/\1/p' | head -1)
+    check          "update by {id:…}: exits 0"      0  "$KB" update "{id:$KB_ID}" jobtitle "By Id"
+    check_contains "update by {id:…}: reads back"   "By Id"    "$KB" show "$KB_NAME"
+    check          "unknown id: exits 1"            1  "$KB" update "{id:xyzzy-no-such-id}" jobtitle "x"
+    # A loose name match must never pick for a writing command. A shared family or
+    # first name is the real case; here two throwaway contacts stand in for it.
+    if "$KB" add "$KB_NAME" "Twin" >/dev/null 2>&1; then
+        check      "two namesakes: update exits 1"  1  "$KB" update "$KB_NAME" jobtitle "ambiguous"
+        check      "two namesakes: delete exits 1"  1  "$KB" delete "$KB_NAME" --force
+        if "$KB" update "$KB_NAME" jobtitle "ambiguous" 2>&1 | grep -q "matches 2 contacts"; then
+            echo -e "  ${green}✓${reset} a tie lists the candidates instead of guessing"; PASS=$((PASS + 1))
+        else
+            echo -e "  ${red}✗${reset} a tie lists the candidates instead of guessing"; FAIL=$((FAIL + 1))
+        fi
+        # An exact full name still wins over the loose matches around it.
+        check      "exact full name wins: exits 0"  0  "$KB" update "$KB_NAME Twin" jobtitle "Exact"
+        "$KB" delete "$KB_NAME Twin" --force >/dev/null 2>&1
+    else
+        echo "  (skipped namesake checks: could not create the second test contact)"
+    fi
     # Notes need com.apple.developer.contacts.notes, which an ad-hoc signed binary
     # cannot hold. It has to fail cleanly, not abort the process (signal 6).
     check          "note refuses with exit 1, not a crash" 1 "$KB" update "$KB_NAME" note "n"

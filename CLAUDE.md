@@ -245,6 +245,40 @@ an ad-hoc signed CLI will never carry it. Two traps if you touch this:
 rejected note never costs the rest of the record. test.sh asserts exit 1 and that
 the message names the entitlement — if that ever turns into 134, point 1 broke.
 
+## contacts-bridge: which contact a name means
+
+`predicateForContacts(matchingName:)` matches loosely on purpose — a first name
+returns every contact carrying it. Every writing command took `contacts.first` of
+that until 28.12.2026, so `update "<first name>" company …` and
+`delete "<first name>" --force` picked whichever one Contacts returned; the
+address book this surfaced on had twenty contacts sharing one first name.
+`resolveContact`/`pickContact` now sit in front of `update`, `remove`, `delete`
+and the note path, in this order:
+
+1. **An id resolves by id.** `{id:…}` — the token `show` prints — and a bare
+   identifier ending in `:ABPerson` are looked up with
+   `predicateForContacts(withIdentifiers:)`. This matters: the name predicate
+   would search for the identifier *as a name* and come back empty, which is the
+   bug the first draft of this had. An id belonging to nobody makes the fetch
+   throw rather than return an empty list, so that case is reported as a miss.
+2. **An exact full name beats the loose matches** around it, so a full name is not
+   refused merely because other people share its first name.
+3. **Anything still ambiguous ends the command**: exit 1 and the candidates on
+   stderr, each with job title, company, first phone and first email so they can
+   be told apart, plus the id to pass back. Duplicates among those details are
+   dropped — contacts exist that carry the same string as job title and company.
+
+The id is printed only in `show`, not in `search`: `search` stays readable across
+twenty hits, and `show` is where one goes to fetch an id.
+
+`firstname`/`lastname` are settable since the same day. Before that a contact
+created with only a given name — which `add` allows — could never be completed
+from here, which is exactly how this bug was found.
+
+Keep real address-book entries out of README, CLAUDE.md and the skills: an example
+of this listing was once drafted straight from live output and carried other
+people's numbers and mail addresses into a public repo. Invent the data.
+
 ## contacts-bridge: append or set
 
 Phones, emails and postal addresses are lists in Contacts, so they are appended
