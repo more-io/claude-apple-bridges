@@ -91,6 +91,8 @@ Change one field of a contact. Anything a contact can have several of is **appen
 ```bash
 ~/.claude/contacts-bridge update <name> phone <value> [label]
 ~/.claude/contacts-bridge update <name> email <value> [label]
+~/.claude/contacts-bridge update <name> firstname <value>
+~/.claude/contacts-bridge update <name> lastname <value>
 ~/.claude/contacts-bridge update <name> company <value>
 ~/.claude/contacts-bridge update <name> jobtitle <value>
 ~/.claude/contacts-bridge update <name> birthday <value>
@@ -100,6 +102,8 @@ Change one field of a contact. Anything a contact can have several of is **appen
 
 | Field | Behaviour | Notes |
 |-------|-----------|-------|
+| `firstname` (or `givenname`) | set | one per contact |
+| `lastname` (or `familyname`, `surname`) | set | one per contact |
 | `phone` | append | label defaults to `mobile` |
 | `email` | append | label defaults to `home` |
 | `address` | append | built from the flags; label defaults to `home` |
@@ -127,6 +131,27 @@ Change one field of a contact. Anything a contact can have several of is **appen
 addresses. Idempotent — a value already present is a no-op (case-insensitive for
 email, whitespace-insensitive for phone, compared on the joined line for an
 address). To change or drop a phone or email, use `remove` (below).
+
+## Picking one of several contacts with the same name
+
+Contacts matches names loosely, so a first name returns everybody carrying it. A
+command that **changes** something therefore refuses rather than guess:
+
+```
+'Roe' matches 3 contacts. Repeat the command with one of these ids instead of the name:
+  Jane Roe (Head of Eng, ACME GmbH, +49 151 1234567) {id:11111111-2222-3333-4444-555555555555:ABPerson}
+  John Roe (+49 151 7654321, john@example.com) {id:66666666-7777-8888-9999-000000000000:ABPerson}
+  Mary Roe (Example AG) {id:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE:ABPerson}
+```
+
+- **An exact full name wins** over the loose matches around it, so `update "Jane Roe" …` works while other Roes exist.
+- **`show` prints the id** — `🆔 {id:…}` — and that token can be passed wherever a name is expected, in `update`, `remove` and `delete`. Quote it; the braces are shell syntax.
+- `search` and `show` are read-only and still list everything they match; only writing commands refuse.
+
+```bash
+~/.claude/contacts-bridge show "Jane Roe"
+~/.claude/contacts-bridge update "{id:11111111-2222-3333-4444-555555555555:ABPerson}" lastname "Roe-Smith"
+```
 
 > **`note` does not work, and cannot be made to.** Since macOS 10.15 the note field
 > requires the `com.apple.developer.contacts.notes` entitlement, which Apple grants

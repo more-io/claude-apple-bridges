@@ -12,6 +12,7 @@
 //                   [--zip <v>] [--city <v>] [--country <v>] [--label <l>]
 //   contacts-bridge update <name> phone <value> [label]            - Add a phone (append, keeps existing)
 //   contacts-bridge update <name> email <value> [label]            - Add an email (append, keeps existing)
+//   contacts-bridge update <name> firstname|lastname <value>         - Set the name (single-valued)
 //   contacts-bridge update <name> company|jobtitle <value>          - Set company / job title (single-valued)
 //   contacts-bridge update <name> birthday <value>                  - Set birthday (YYYY-MM-DD, DD.MM.YYYY or MM-DD)
 //   contacts-bridge update <name> note <value>                      - Set the note (needs an Apple entitlement)
@@ -162,6 +163,9 @@ func formatContact(_ contact: CNContact, detailed: Bool = false) {
     }
 
     if detailed {
+        // Only in the detailed view: `show` is where one goes to fetch an id, while
+        // `search` stays readable across twenty hits.
+        print("  🆔 {id:\(contact.identifier)}")
         if contact.isKeyAvailable(CNContactNoteKey), !contact.note.isEmpty {
             print("  📝 \(contact.note)")
         }
@@ -179,6 +183,101 @@ func formatContact(_ contact: CNContact, detailed: Bool = false) {
 func findContacts(matching name: String) throws -> [CNContact] {
     let predicate = CNContact.predicateForContacts(matchingName: name)
     return try store.unifiedContacts(matching: predicate, keysToFetch: fetchKeys)
+}
+
+// MARK: - Picking the Right Contact
+
+// `predicateForContacts(matchingName:)` matches loosely and by design: "Thomas"
+// returns every Thomas in the address book. Every writing command used to take
+// `contacts.first` of that — whichever one Contacts happened to return — so
+// `update "Thomas" company …` or `delete "Thomas" --force` could hit a namesake.
+// On the machine this was found on, 20 contacts share that first name. Same shape
+// of bug as the one fixed in reminders-bridge on 20.12.2026, same remedy: an id
+// wins over a name, and a tie is refused instead of guessed.
+enum ContactMatch {
+    case one(CNContact)
+    case miss
+    case ambiguous([CNContact])
+}
+
+/// `show` prints "{id:…}" after every contact; that token, and the bare
+/// identifier inside it, work wherever a name is expected.
+func resolveContact(_ contacts: [CNContact], selector: String) -> ContactMatch {
+    if selector.hasPrefix("{id:") && selector.hasSuffix("}") {
+        let id = String(selector.dropFirst(4).dropLast())
+        if let hit = contacts.first(where: { $0.identifier == id }) { return .one(hit) }
+        return .miss
+    }
+    if let hit = contacts.first(where: { $0.identifier == selector }) { return .one(hit) }
+    switch contacts.count {
+    case 0:  return .miss
+    case 1:  return .one(contacts[0])
+    default:
+        // An exact full-name hit beats the loose matches around it: "Jane Roe" must
+        // not be refused merely because "Jane Roeder" exists too.
+        let exact = contacts.filter { fullName($0).lowercased() == selector.lowercased() }
+        if exact.count == 1 { return .one(exact[0]) }
+        return .ambiguous(exact.isEmpty ? contacts : exact)
+    }
+}
+
+/// One line per candidate, with enough to tell people apart plus the id to pass back.
+func describeContact(_ contact: CNContact) -> String {
+    var parts: [String] = []
+    if contact.isKeyAvailable(CNContactJobTitleKey), !contact.jobTitle.isEmpty { parts.append(contact.jobTitle) }
+    if !contact.organizationName.isEmpty { parts.append(contact.organizationName) }
+    if let phone = contact.phoneNumbers.first { parts.append(phone.value.stringValue) }
+    if let mail = contact.emailAddresses.first { parts.append(mail.value as String) }
+    // Some contacts carry the same string as job title and company; printing it
+    // twice helps nobody tell them apart.
+    var seen = Set<String>()
+    let unique = parts.filter { seen.insert($0).inserted }
+    let detail = unique.isEmpty ? "" : " (\(unique.joined(separator: ", ")))"
+    return "\(fullName(contact))\(detail) {id:\(contact.identifier)}"
+}
+
+/// Looks a contact up for a writing command. Prints the reason and exits when it
+/// cannot name exactly one — a write never falls back to a guess.
+func pickContact(_ selector: String, keysToFetch: [CNKeyDescriptor] = fetchKeys) -> CNContact {
+    // An id has to be looked up BY id: the name predicate would search for the
+    // identifier as if it were a name and come back empty.
+    let identifier: String? = {
+        if selector.hasPrefix("{id:") && selector.hasSuffix("}") {
+            return String(selector.dropFirst(4).dropLast())
+        }
+        return selector.hasSuffix(":ABPerson") ? selector : nil
+    }()
+
+    let contacts: [CNContact]
+    do {
+        let predicate = identifier.map { CNContact.predicateForContacts(withIdentifiers: [$0]) }
+            ?? CNContact.predicateForContacts(matchingName: selector)
+        contacts = try store.unifiedContacts(matching: predicate, keysToFetch: keysToFetch)
+    } catch {
+        // An id that belongs to no contact makes the fetch fail rather than return
+        // an empty list, which is a miss, not an error worth a stack of its own.
+        if identifier != nil {
+            fputs("Contact '\(selector)' not found.\n", stderr); exit(1)
+        }
+        fputs("Error: \(error.localizedDescription)\n", stderr); exit(1)
+    }
+    if identifier != nil {
+        guard let hit = contacts.first else {
+            fputs("Contact '\(selector)' not found.\n", stderr); exit(1)
+        }
+        return hit
+    }
+    switch resolveContact(contacts, selector: selector) {
+    case .one(let contact):
+        return contact
+    case .miss:
+        fputs("Contact '\(selector)' not found.\n", stderr); exit(1)
+    case .ambiguous(let matches):
+        fputs("'\(selector)' matches \(matches.count) contacts. Repeat the command with "
+              + "one of these ids instead of the name:\n", stderr)
+        for contact in matches { fputs("  \(describeContact(contact))\n", stderr) }
+        exit(1)
+    }
 }
 
 // MARK: - Commands
@@ -261,12 +360,8 @@ func addContact(firstName: String, lastName: String, phone: String?, email: Stri
 /// failure is reported as what it is instead of being passed off as an error of
 /// the caller's making.
 func setContactNote(name: String, note: String) {
-    let predicate = CNContact.predicateForContacts(matchingName: name)
+    let contact = pickContact(name, keysToFetch: fetchKeysWithNote)
     do {
-        let contacts = try store.unifiedContacts(matching: predicate, keysToFetch: fetchKeysWithNote)
-        guard let contact = contacts.first else {
-            fputs("Contact '\(name)' not found.\n", stderr); exit(1)
-        }
         // The fetch does NOT throw when the entitlement is missing — it quietly
         // returns the contact without the note key, and `setNote` then raises an
         // Objective-C exception that Swift cannot catch (the process aborts with
@@ -327,11 +422,8 @@ func mapPhoneLabel(_ label: String?) -> String? {
 /// numbers/addresses.
 func updateContact(name: String, field: String, value: String, label: String?,
                    options: [String: String] = [:]) {
+    let contact = pickContact(name)
     do {
-        let contacts = try findContacts(matching: name)
-        guard let contact = contacts.first else {
-            fputs("Contact '\(name)' not found.\n", stderr); exit(1)
-        }
         guard let mutable = contact.mutableCopy() as? CNMutableContact else { exit(1) }
 
         switch field.lowercased() {
@@ -361,6 +453,19 @@ func updateContact(name: String, field: String, value: String, label: String?,
 
         // Company and job title are single-valued in Contacts — there is no list
         // to append to, so these set. Everything multi-valued keeps appending.
+        // The name itself was unsettable until 28.12.2026: a contact created with
+        // only a given name could never be completed from here.
+        case "firstname", "givenname":
+            if mutable.givenName == value {
+                print("First name already set for \(fullName(contact)): \(value)"); return
+            }
+            mutable.givenName = value
+        case "lastname", "familyname", "surname":
+            if mutable.familyName == value {
+                print("Last name already set for \(fullName(contact)): \(value)"); return
+            }
+            mutable.familyName = value
+
         case "company", "organization":
             if mutable.organizationName == value {
                 print("Company already set for \(fullName(contact)): \(value)"); return
@@ -392,8 +497,8 @@ func updateContact(name: String, field: String, value: String, label: String?,
                 CNLabeledValue(label: mapGenericLabel(label) ?? CNLabelHome, value: address))
 
         default:
-            fputs("Unknown field '\(field)'. Use phone, email, company, jobtitle, "
-                  + "birthday, address or note.\n", stderr)
+            fputs("Unknown field '\(field)'. Use phone, email, firstname, lastname, "
+                  + "company, jobtitle, birthday, address or note.\n", stderr)
             exit(1)
         }
 
@@ -402,6 +507,8 @@ func updateContact(name: String, field: String, value: String, label: String?,
         try store.execute(saveRequest)
 
         switch field.lowercased() {
+        case "firstname", "givenname":         print("Set first name: \(fullName(contact)) → \(value)")
+        case "lastname", "familyname", "surname": print("Set last name: \(fullName(contact)) → \(value)")
         case "company", "organization":        print("Set company for \(fullName(contact)): \(value)")
         case "jobtitle", "position", "title":  print("Set job title for \(fullName(contact)): \(value)")
         case "birthday":                       print("Set birthday for \(fullName(contact)): \(value)")
@@ -416,11 +523,8 @@ func updateContact(name: String, field: String, value: String, label: String?,
 /// Removes every phone or email matching the given value from a contact.
 /// Match is whitespace-insensitive for phone, case-insensitive for email.
 func removeContactField(name: String, field: String, value: String) {
+    let contact = pickContact(name)
     do {
-        let contacts = try findContacts(matching: name)
-        guard let contact = contacts.first else {
-            fputs("Contact '\(name)' not found.\n", stderr); exit(1)
-        }
         guard let mutable = contact.mutableCopy() as? CNMutableContact else { exit(1) }
 
         var removed = 0
@@ -456,13 +560,10 @@ func removeContactField(name: String, field: String, value: String) {
 }
 
 func deleteContact(name: String, force: Bool) {
+    let contact = pickContact(name)
     do {
-        let contacts = try findContacts(matching: name)
-        guard let contact = contacts.first else {
-            fputs("Contact '\(name)' not found.\n", stderr); exit(1)
-        }
         guard force else {
-            print("Would delete contact: \(fullName(contact))")
+            print("Would delete contact: \(fullName(contact)) {id:\(contact.identifier)}")
             if !contact.phoneNumbers.isEmpty {
                 print("  📞 \(contact.phoneNumbers.map { $0.value.stringValue }.joined(separator: ", "))")
             }
@@ -570,6 +671,7 @@ guard args.count >= 2 else {
     print("            [--street <v>] [--zip <v>] [--city <v>] [--country <v>]")
     print("  contacts-bridge update <name> phone <value> [label]   (append, keeps existing)")
     print("  contacts-bridge update <name> email <value> [label]   (append, keeps existing)")
+    print("  contacts-bridge update <name> firstname|lastname <value>  (set, single-valued)")
     print("  contacts-bridge update <name> company|jobtitle <value>   (set, single-valued)")
     print("  contacts-bridge update <name> birthday <YYYY-MM-DD|DD.MM.YYYY|MM-DD>")
     print("  contacts-bridge update <name> note <text>             (needs an Apple entitlement)")
@@ -578,6 +680,11 @@ guard args.count >= 2 else {
     print("  contacts-bridge delete <name> [--force]")
     print("  contacts-bridge birthdays-today")
     print("  contacts-bridge birthdays-upcoming <days>")
+    print("")
+    print("  <name> matches loosely, so it can hit several contacts. A writing command")
+    print("  then changes nothing and lists the candidates with their ids; pass such an")
+    print("  id, as `show` prints it, in place of the name. An exact full name wins over")
+    print("  the loose matches around it.")
     exit(0)
 }
 
@@ -635,6 +742,7 @@ case "add":
 case "update":
     let updateUsage = """
     Usage: contacts-bridge update <name> phone|email <value> [label]      (append)
+           contacts-bridge update <name> firstname|lastname <value>       (set)
            contacts-bridge update <name> company|jobtitle <value>         (set)
            contacts-bridge update <name> birthday <YYYY-MM-DD|DD.MM.YYYY|MM-DD>
            contacts-bridge update <name> note <text>

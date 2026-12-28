@@ -158,6 +158,8 @@ contacts-bridge add <firstName> [lastName] [phone] [email]    Add a new contact
         [--street <v>] [--zip <v>] [--city <v>] [--country <v>]
 contacts-bridge update <name> phone <value> [label]           Add a phone (append, keeps existing)
 contacts-bridge update <name> email <value> [label]           Add an email (append, keeps existing)
+contacts-bridge update <name> firstname <value>               Set the first name (single-valued)
+contacts-bridge update <name> lastname <value>                Set the last name (single-valued)
 contacts-bridge update <name> company <value>                 Set the company (single-valued)
 contacts-bridge update <name> jobtitle <value>                Set the job title (single-valued)
 contacts-bridge update <name> birthday <value>                Set the birthday
@@ -182,6 +184,18 @@ contacts-bridge add "Jane" "Roe" --company "ACME GmbH" --jobtitle "Head of Eng" 
     --street "Teststr. 1" --zip "80331" --city "München" --label work
 contacts-bridge update "Jane Roe" address --street "Zweitweg 9" --zip "10115" --city "Berlin" --label home
 ```
+
+**A name can match several contacts, and a write then changes nothing.** Contacts matches names loosely: a first name returns every contact carrying it. `update`, `remove` and `delete` used to take whichever one came back first — on a real address book a common first name can easily cover twenty people, which made `delete "<first name>" --force` a coin toss. They now refuse and list the candidates instead:
+
+```
+$ contacts-bridge update "Roe" company "ACME"
+'Roe' matches 3 contacts. Repeat the command with one of these ids instead of the name:
+  Jane Roe (Head of Eng, ACME GmbH, +49 151 1234567) {id:11111111-2222-3333-4444-555555555555:ABPerson}
+  John Roe (+49 151 7654321, john@example.com) {id:66666666-7777-8888-9999-000000000000:ABPerson}
+  Mary Roe (Example AG) {id:AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE:ABPerson}
+```
+
+`show` prints that `{id:…}` after every contact, and it works wherever a name is expected. An **exact full name wins** over the loose matches around it, so `update "Jane Roe" …` still works while other Roes exist.
 
 > **Notes do not work, and cannot.** Since macOS 10.15 reading or writing a contact's note requires the `com.apple.developer.contacts.notes` entitlement, which Apple grants per application — an ad-hoc signed CLI cannot carry it. `update … note` and `add --note` therefore fail with exit 1 and say so; every other field of the same `add` is still written. There is no workaround short of a signed app with that entitlement.
 
